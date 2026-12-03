@@ -1,6 +1,6 @@
 name: fastory_sdk_example
 description: Demo app for the fastory_sdk plugin.
-version: 0.5.2
+version: 0.6.0
 publish_to: none
 
 environment:
@@ -14,6 +14,8 @@ dependencies:
 
 dev_dependencies:
   flutter_test:
+    sdk: flutter
+  integration_test:
     sdk: flutter
 
 flutter:

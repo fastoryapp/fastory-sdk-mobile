@@ -43,6 +43,12 @@ public protocol FastoryEventsDelegate: AnyObject {
     /// what to do about it — log it, alert its team, offer the fan something else — so the SDK
     /// reports and never retries on its own.
     func fastorySurfaceLoadFailed(_ failure: FastoryLoadFailure)
+
+    /// An activity declared with `Fastory.trackActivity` left the queue without a star (SPEC § 14.4):
+    /// a cap the server applied, a refusal, a full queue or an activity too old to send. Emitted once
+    /// per activity, never for one credited, never for one still waiting, and never for the
+    /// activities a sign-out or a change of fan erases.
+    func fastoryActivityNotCredited(_ notCredited: FastoryActivityNotCredited)
 }
 
 public extension FastoryEventsDelegate {
@@ -59,6 +65,8 @@ public extension FastoryEventsDelegate {
     func fastoryMembershipClosed() {}
 
     func fastorySurfaceLoadFailed(_ failure: FastoryLoadFailure) {}
+
+    func fastoryActivityNotCredited(_ notCredited: FastoryActivityNotCredited) {}
 }
 
 /// Hands the SDK a fresh host assertion when it needs to renew a delegated session. Registered with
@@ -82,6 +90,13 @@ public enum Fastory {
     private static let stateLock = NSLock()
     private static var storedConfig: FastoryConfig?
     private static var storedIdentity: FastoryResolvedIdentity?
+    /// The session generation of the call that stored `storedIdentity`: a `logout()` whose erasure
+    /// ends late keeps a fan stored by a call made after it, and no other.
+    private static var storedIdentityGeneration = 0
+    /// The generation of the call whose erasure is still running and that signs the stored fan out —
+    /// a `logout()`, or an `identify` that replaces that fan —, nil with none: until it ends, that
+    /// fan is still stored, yet is already gone for any call made after it.
+    private static var storedSignOutGeneration: Int?
     /// The embed session the last `identify(.hostToken)` resolved, kept so the hub can mint a fresh
     /// single-use handoff from it at load time. Guarded like the two fields above, cleared whenever
     /// the fan behind it goes (logout, `identify(.anonymous)`, a failed resolution, a configuration
@@ -290,6 +305,22 @@ public enum Fastory {
     /// which the warm-up gates on and which moves only as a transition starts: a warm-up whose
     /// `configure` came during an erasure must still be prepared (SPEC § 2.5).
     private static var pageGeneration = 0
+    /// The erasures `apply` started and that have not completed yet. Main-thread-only.
+    private static var erasuresRunning = 0
+    /// A reload of the surface on screen decided while an erasure still ran, done once the last one
+    /// ends: a page loaded inside an erasure's window would read the previous fan's cookies, or lose
+    /// the new fan's to it (SPEC § 7). Main-thread-only.
+    private static var reloadOwed = false
+    /// The reloads `reloadIfOwed` has done, so an erasure can tell whether one ran while it ran.
+    private static var identityReloads = 0
+    /// How long an erasure holds back the reload of the surface on screen. Past it, the erasure stops
+    /// counting, so one that never completes cannot keep every later reload from happening; the
+    /// transition it belongs to still lands only when it completes.
+    private static let erasureBound: TimeInterval = 10
+    /// Schedules the bound on an erasure. Seam for tests, like `renewalSchedule`.
+    static var erasureBoundSchedule: (TimeInterval, DispatchWorkItem) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
     static var eraseWebsiteData: ([URL], @escaping () -> Void) -> Void = {
         FastoryWebsiteDataEraser.erase(origins: $0, completion: $1)
     }
@@ -304,19 +335,78 @@ public enum Fastory {
     }
 
     /// Stores the configuration and hands back the one it replaced, so the caller decides what the
-    /// replacement invalidates without a second lock acquisition racing the first.
+    /// replacement invalidates without a second lock acquisition racing the first. A configuration
+    /// that replaces another drops the identity in the same step: a reader on another thread that
+    /// reads the configuration before the identity, and sees the new one, never sees the previous
+    /// one's fan beside it.
     private static func store(config: FastoryConfig) -> FastoryConfig? {
         stateLock.lock()
         defer { stateLock.unlock() }
         let previous = storedConfig
         storedConfig = config
+        if previous != nil, previous != config {
+            storedIdentity = nil
+            storedIdentityGeneration = storedSessionGeneration
+        }
         return previous
     }
 
-    private static func store(identity: FastoryResolvedIdentity?) {
+    /// `generation` is that of the call the identity comes from, when its answer may land after a
+    /// later call began; by default, the generation in force.
+    private static func store(identity: FastoryResolvedIdentity?, by generation: Int? = nil) {
         stateLock.lock()
         storedIdentity = identity
+        storedIdentityGeneration = generation ?? storedSessionGeneration
+        // Stored by the sign-out's own call or a later one, so no longer the fan it signs out.
+        if let signOut = storedSignOutGeneration, signOut <= storedIdentityGeneration {
+            storedSignOutGeneration = nil
+        }
         stateLock.unlock()
+    }
+
+    /// A renewal refreshes the fan in force and identifies no one, so the identity keeps the
+    /// generation of the call that identified that fan, and a fan refilling an empty identity none.
+    private static func store(renewedIdentity identity: FastoryResolvedIdentity) {
+        stateLock.lock()
+        if storedIdentity == nil {
+            storedIdentityGeneration = 0
+        }
+        storedIdentity = identity
+        stateLock.unlock()
+    }
+
+    /// The identity a call made now resolves from (SPEC § 2.6.1): the stored one, except a fan that a
+    /// call still erasing — a `logout()`, or an `identify` replacing that fan — has signed out.
+    private static var identityAfterSignOut: FastoryResolvedIdentity? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if let signOut = storedSignOutGeneration, storedIdentityGeneration <= signOut {
+            return nil
+        }
+        return storedIdentity
+    }
+
+    private static func beginSignOut(_ generation: Int) {
+        stateLock.lock()
+        storedSignOutGeneration = generation
+        stateLock.unlock()
+    }
+
+    /// Ends the sign-out of `generation` and drops the identity unless a call made after it began
+    /// stored it, and says whether it did: the last call decides the identity in force, not the order
+    /// in which erasures end (SPEC § 2.6.1). A renewal keeps no fan.
+    /// An `identify` a later call superseded ends its sign-out here too: it had already revoked the
+    /// fan it was replacing, whose session and persisted identity are gone, so that fan does not stay.
+    private static func dropIdentity(unlessStoredAfter generation: Int) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if storedSignOutGeneration == generation {
+            storedSignOutGeneration = nil
+        }
+        guard storedIdentityGeneration <= generation else { return false }
+        storedIdentity = nil
+        storedIdentityGeneration = generation
+        return true
     }
 
     /// The embed session token behind the current delegated identity, read on the main thread when
@@ -388,10 +478,12 @@ public enum Fastory {
         return storedSessionGeneration
     }
 
-    private static func advanceSessionGeneration() {
+    @discardableResult
+    private static func advanceSessionGeneration() -> Int {
         stateLock.lock()
+        defer { stateLock.unlock() }
         storedSessionGeneration += 1
-        stateLock.unlock()
+        return storedSessionGeneration
     }
 
     private static var isLaunchWaitPending: Bool {
@@ -478,6 +570,7 @@ public enum Fastory {
             assertionFailure("Fastory.configure(_:) rejected the configuration: \(error)")
             return
         }
+        FastoryActivities.configurationWillChange()
         let previous = store(config: config)
         let replacesConfiguration = previous != nil && previous != config
         if replacesConfiguration {
@@ -496,6 +589,7 @@ public enum Fastory {
             // carries it; no event is emitted from the cache.
             rehydratePersistedIdentity(config: config)
         }
+        FastoryActivities.configured(config, replacesConfiguration: replacesConfiguration)
         let generation = sessionGeneration
         onMain {
             if replacesConfiguration {
@@ -522,10 +616,13 @@ public enum Fastory {
         guard identity == nil, let persisted = FastoryIdentityPersistence.load(config: config) else {
             return
         }
-        store(identity: persisted)
+        // Restored, not identified: no call stands behind it, so any `logout()` under way drops it.
+        store(identity: persisted, by: 0)
         if persisted.mode == .fanId {
             holdUnreadRefreshToken(config: config)
             beginLaunchWait()
+            // The launch renews this fan, and may still let them go (SPEC § 14.2).
+            FastoryActivities.launchDecisionBegan()
         }
     }
 
@@ -539,6 +636,7 @@ public enum Fastory {
     private static func startLaunch(config: FastoryConfig, generation: Int) {
         guard generation == sessionGeneration, config == Fastory.config, config.publishableKey != nil else {
             endLaunchWait()
+            FastoryActivities.launchSettled()
             return
         }
         guard protectedDataAvailable() else {
@@ -551,10 +649,15 @@ public enum Fastory {
         let mode = identity?.mode
         if mode == .fanId, delegatedSessionToken == nil {
             boundLaunchWait()
+            FastoryActivities.launchDecisionBegan()
             renewDelegatedSessionNow()
+            if renewalInFlight == nil {
+                FastoryActivities.launchSettled()
+            }
             return
         }
         endLaunchWait()
+        FastoryActivities.launchSettled()
         reexchangeSessionlessHostTokenFan()
         if mode != .fanId {
             eraseUnpairedRefreshToken(config: config, generation: generation)
@@ -897,17 +1000,31 @@ public enum Fastory {
             completion?(.failure(.network))
             return
         }
-        startNewGeneration()
+        // As for a resolved fan: the announcement follows the identity a sign-out still erasing lands on.
+        let announced = FastoryIdentityRules.transition(requesting: requested, from: identityAfterSignOut)
+            .emitsIdentityResolved
+        let generation = startNewGeneration()
+        let activities = FastoryActivities.identityResolved(resolved, config: config)
+        let fanBefore = identity?.fanId
+        if transition.erasesStorage {
+            beginSignOut(generation)
+        }
         apply(transition, config: config) {
+            guard !isSuperseded(generation) else {
+                landSuperseded(generation, activities: activities, fanBefore: fanBefore)
+                completion?(.success(resolved))
+                return
+            }
             // Set before emitting, so a delegate reading Fastory.identity sees the new fan.
-            store(identity: resolved)
+            store(identity: resolved, by: generation)
+            FastoryActivities.transitionLanded(activities)
             // A resolved change that revokes the standing answer — `identify(.anonymous)` over a
             // delegated fan — is a different identity, so a live game re-asks and gets `unavailable`
             // (SPEC § 13.9.2). An idempotent same-identity call does not revoke and stays silent.
             if transition.revokesBridgeReplies {
                 FastorySessionPush.broadcast()
             }
-            if transition.emitsIdentityResolved {
+            if announced {
                 eventsDelegate?.fastoryIdentityResolved(resolved)
             }
             completion?(.success(resolved))
@@ -934,7 +1051,7 @@ public enum Fastory {
             completion?(.failure(.modeUnavailable(.hostToken)))
             return
         }
-        startNewGeneration()
+        let generation = startNewGeneration()
         let originString = delegatedOrigin(for: config)
 
         FastoryWorkspaceResolver.shared.whenResolved(config: config) { result in
@@ -943,6 +1060,7 @@ public enum Fastory {
                 failIdentifiedResolution(
                     FastoryIdentityExchangeClassifier.error(from: bootstrapError),
                     config: config,
+                    generation: generation,
                     completion: completion
                 )
             case .success(let workspace):
@@ -954,11 +1072,11 @@ public enum Fastory {
                 ) { exchange in
                     switch exchange {
                     case .failure(let error):
-                        failIdentifiedResolution(error, config: config, completion: completion)
+                        failIdentifiedResolution(error, config: config, generation: generation, completion: completion)
                     case .success(let session):
                         resolveIdentifiedFan(
                             session, mode: .hostToken, origin: originString,
-                            config: config, completion: completion
+                            config: config, generation: generation, completion: completion
                         )
                     }
                 }
@@ -983,7 +1101,7 @@ public enum Fastory {
             completion?(.failure(.modeUnavailable(.fanId)))
             return
         }
-        startNewGeneration()
+        let generation = startNewGeneration()
         let originString = delegatedOrigin(for: config)
 
         FastoryWorkspaceResolver.shared.whenResolved(config: config) { result in
@@ -992,6 +1110,7 @@ public enum Fastory {
                 failIdentifiedResolution(
                     FastoryIdentityExchangeClassifier.error(from: bootstrapError),
                     config: config,
+                    generation: generation,
                     completion: completion
                 )
             case .success:
@@ -1003,6 +1122,7 @@ public enum Fastory {
                     failIdentifiedResolution(
                         .rejected(code: "sdk_application_id_required"),
                         config: config,
+                        generation: generation,
                         completion: completion
                     )
                     return
@@ -1018,9 +1138,13 @@ public enum Fastory {
                     onMain {
                         switch outcome {
                         case .failure(.cancelled):
-                            failIdentifiedResolution(.loginCancelled, config: config, completion: completion)
+                            failIdentifiedResolution(
+                                .loginCancelled, config: config, generation: generation, completion: completion
+                            )
                         case .failure(.failed):
-                            failIdentifiedResolution(.network, config: config, completion: completion)
+                            failIdentifiedResolution(
+                                .network, config: config, generation: generation, completion: completion
+                            )
                         case .success(let granted):
                             FastoryDelegatedSessionClient.shared.exchangeLoginCode(
                                 code: granted.code,
@@ -1031,11 +1155,13 @@ public enum Fastory {
                             ) { exchange in
                                 switch exchange {
                                 case .failure(let error):
-                                    failIdentifiedResolution(error, config: config, completion: completion)
+                                    failIdentifiedResolution(
+                                        error, config: config, generation: generation, completion: completion
+                                    )
                                 case .success(let session):
                                     resolveIdentifiedFan(
                                         session, mode: .fanId, origin: originString,
-                                        config: config, completion: completion
+                                        config: config, generation: generation, completion: completion
                                     )
                                 }
                             }
@@ -1051,23 +1177,52 @@ public enum Fastory {
         mode: FastoryIdentityMode,
         origin: String,
         config: FastoryConfig,
+        generation: Int,
         completion: ((Result<FastoryResolvedIdentity, FastoryIdentifyError>) -> Void)?
     ) {
         let resolved = FastoryResolvedIdentity(mode: mode, fanId: session.fanId)
+        guard !isSuperseded(generation) else {
+            completion?(.success(resolved))
+            return
+        }
         let transition = FastoryIdentityRules.afterResolution(resolved, from: identity)
+        // The erasure follows the fan still stored, whose web data the sign-out is erasing anyway; the
+        // announcement follows the identity the sign-out lands on, so the fan it signs out, identified
+        // again, is announced again.
+        let announced = FastoryIdentityRules.afterResolution(resolved, from: identityAfterSignOut)
+            .emitsIdentityResolved
+        let activities = FastoryActivities.identityResolved(resolved, config: config)
+        let fanBefore = identity?.fanId
+        if transition.erasesStorage {
+            beginSignOut(generation)
+        }
         // `apply` revokes the previous fan's standing answer when the fan changed; the fresh token is
         // set right after, so a different fan is revoke-then-populate and the same fan is a refresh.
         apply(transition, config: config) {
-            store(identity: resolved)
+            guard !isSuperseded(generation) else {
+                landSuperseded(generation, activities: activities, fanBefore: fanBefore)
+                completion?(.success(resolved))
+                return
+            }
+            store(identity: resolved, by: generation)
             adoptDelegatedSession(session, origin: origin, config: config)
-            if transition.emitsIdentityResolved {
-                // A different fan now stands behind the answer; a same-fan re-identify is idempotent
-                // and stays observable as nothing, this channel included (SPEC § 13.9.2).
-                FastorySessionPush.broadcast()
+            FastoryActivities.transitionLanded(activities)
+            // A fresh session stands behind the answer whether or not the fan changed, so a live game
+            // re-reads it unconditionally (SPEC § 13.9.2).
+            FastorySessionPush.broadcast()
+            if announced {
                 eventsDelegate?.fastoryIdentityResolved(resolved)
             }
             completion?(.success(resolved))
         }
+    }
+
+    /// Whether a later `identify`, `logout()` or replacing `configure` began after the call that
+    /// started `generation`. The last call decides the identity (SPEC § 2.6.1), so the answer of an
+    /// earlier one changes nothing — no identity, no session, no event — whenever it lands, and its
+    /// completion reports only its own outcome.
+    private static func isSuperseded(_ generation: Int) -> Bool {
+        generation != sessionGeneration
     }
 
     /// Records a freshly minted delegated session and everything that hangs off it: the token the
@@ -1087,6 +1242,7 @@ public enum Fastory {
         }
         keepRefreshToken(of: session, config: config)
         armDelegatedRenewal(for: session.token)
+        FastoryActivities.sessionBecameAvailable()
     }
 
     /// Stores the refresh token a `fanId` session came with, in place of the one held until now. A
@@ -1134,15 +1290,32 @@ public enum Fastory {
     private static func failIdentifiedResolution(
         _ error: FastoryIdentifyError,
         config: FastoryConfig,
+        generation: Int,
         completion: ((Result<FastoryResolvedIdentity, FastoryIdentifyError>) -> Void)?
     ) {
+        guard !isSuperseded(generation) else {
+            completion?(.failure(error))
+            return
+        }
         let transition = FastoryIdentityRules.afterResolutionFailure(from: identity)
         // Read before `apply` revokes the answer: with no fan and no answer standing, a live game
         // read `unavailable` and still does, so it is not signalled (SPEC § 13.9.2).
         let gamesHeldASession = identity?.fanId != nil
             || FastoryBridgeResponder.standingReply(for: .userToken) != nil
+        // The activities stay for the fan who owns them, sent for no one (SPEC § 14.2).
+        let activities = FastoryActivities.identityLeft()
+        let fanBefore = identity?.fanId
+        if transition.erasesStorage {
+            beginSignOut(generation)
+        }
         apply(transition, config: config) {
+            guard !isSuperseded(generation) else {
+                landSuperseded(generation, activities: activities, fanBefore: fanBefore)
+                completion?(.failure(error))
+                return
+            }
             store(identity: nil)
+            FastoryActivities.transitionLanded(activities)
             if gamesHeldASession {
                 FastorySessionPush.broadcast()
             }
@@ -1221,7 +1394,7 @@ public enum Fastory {
     ///
     /// One renewal at a time: a call made while one is in flight waits for it, since rotation admits a
     /// single successor and a second presentation would read as a replay.
-    static func renewDelegatedSessionNow(completion: (() -> Void)? = nil) {
+    static func renewDelegatedSessionNow(askedByActivities: Bool = false, completion: (() -> Void)? = nil) {
         guard let config else {
             completion?()
             return
@@ -1230,6 +1403,16 @@ public enum Fastory {
         if renewalInFlight == generation {
             if renewalFan != identity {
                 renewalOwedToCurrentFan = true
+                // The queue asked for the fan now in force: the renewal owed to them is the queue's.
+                if askedByActivities {
+                    renewalOwedToActivities = true
+                } else if completion == nil {
+                    renewalOwedToLifecycle = true
+                }
+            }
+            // Joining leaves the renewal's reading of the answer as it was (SPEC § 14.3).
+            if completion == nil {
+                renewalJoinedByLifecycle = true
             }
             if let completion {
                 renewalWaiters.append(completion)
@@ -1237,13 +1420,20 @@ public enum Fastory {
             return
         }
         if let token = delegatedSessionToken, let origin = delegatedSessionOrigin {
-            beginRenewal(generation: generation, completion: completion)
+            beginRenewal(generation: generation, askedByActivities: askedByActivities, completion: completion)
             FastoryDelegatedSessionClient.shared.refresh(
                 sessionToken: token,
                 origin: origin,
                 environment: config.environment
-            ) { result in
+            ) { result, status in
                 guard renewalStillCurrent(generation) else { return }
+                if case .failure = result, renewalAskedByActivities, RenewalAnswer.serverPaced(status) {
+                    // A busy server takes no second renewal request from the queue (SPEC § 14.3).
+                    activityRenewalPaced = true
+                    keepTheLifecyclesRetry()
+                    finishRenewal()
+                    return
+                }
                 switch result {
                 case .success(let renewed):
                     // The same session extended: identity and persistence are untouched, only the
@@ -1254,6 +1444,7 @@ public enum Fastory {
                     // The standing answer changed under a live game — tell it to re-read (SPEC § 13.9).
                     FastorySessionPush.broadcast()
                     armDelegatedRenewal(for: renewed)
+                    FastoryActivities.sessionBecameAvailable()
                     finishRenewal()
                 case .failure:
                     renewThroughModeCredential(config: config, generation: generation)
@@ -1266,7 +1457,7 @@ public enum Fastory {
             completion?()
             return
         }
-        beginRenewal(generation: generation, completion: completion)
+        beginRenewal(generation: generation, askedByActivities: askedByActivities, completion: completion)
         renewThroughModeCredential(config: config, generation: generation)
     }
 
@@ -1316,7 +1507,7 @@ public enum Fastory {
               let applicationId = FastoryWorkspaceResolver.shared.applicationId(),
               !applicationId.isEmpty else {
             let revocation = FastoryIdentityRevocation(reason: .rejected, code: "sdk_application_id_required")
-            finishReexchange(.refused(revocation), mode: .fanId, origin: origin, config: config, generation: generation)
+            finishReexchange(.refused(revocation), status: nil, mode: .fanId, origin: origin, config: config, generation: generation)
             return
         }
         FastoryDelegatedSessionClient.shared.refreshGrant(
@@ -1324,7 +1515,7 @@ public enum Fastory {
             publishableKey: publishableKey,
             applicationId: applicationId,
             environment: config.environment
-        ) { result in
+        ) { result, status in
             let answer: RenewalAnswer
             switch result {
             case .renewed(let session):
@@ -1334,7 +1525,7 @@ public enum Fastory {
             case .failed(.refused(let reason, let code)):
                 answer = .refused(FastoryIdentityRevocation(reason: reason, code: code))
             }
-            finishReexchange(answer, mode: .fanId, origin: origin, config: config, generation: generation)
+            finishReexchange(answer, status: status, mode: .fanId, origin: origin, config: config, generation: generation)
         }
     }
 
@@ -1345,14 +1536,14 @@ public enum Fastory {
     private static func reexchangeThroughProvider(config: FastoryConfig, generation: Int) {
         let lapsed = RenewalAnswer.refused(FastoryIdentityRevocation(reason: .expired))
         guard let provider = hostTokenProvider else {
-            finishReexchange(lapsed, mode: .hostToken, origin: nil, config: config, generation: generation)
+            finishReexchange(lapsed, status: nil, mode: .hostToken, origin: nil, config: config, generation: generation)
             return
         }
         provider { freshToken in
             onMain {
                 guard let jwt = freshToken?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !jwt.isEmpty else {
-                    finishReexchange(lapsed, mode: .hostToken, origin: nil, config: config, generation: generation)
+                    finishReexchange(lapsed, status: nil, mode: .hostToken, origin: nil, config: config, generation: generation)
                     return
                 }
                 FastoryWorkspaceResolver.shared.whenResolved(config: config) { result in
@@ -1360,7 +1551,7 @@ public enum Fastory {
                     case .failure(let bootstrapError):
                         finishReexchange(
                             RenewalAnswer(.failure(FastoryIdentityExchangeClassifier.error(from: bootstrapError))),
-                            mode: .hostToken, origin: nil, config: config, generation: generation
+                            status: nil, mode: .hostToken, origin: nil, config: config, generation: generation
                         )
                     case .success(let workspace):
                         let origin = delegatedOrigin(for: config)
@@ -1369,10 +1560,10 @@ public enum Fastory {
                             workspaceId: workspace.id,
                             origin: origin,
                             environment: config.environment
-                        ) { exchange in
+                        ) { exchange, status in
                             finishReexchange(
                                 RenewalAnswer(exchange),
-                                mode: .hostToken, origin: origin, config: config, generation: generation
+                                status: status, mode: .hostToken, origin: origin, config: config, generation: generation
                             )
                         }
                     }
@@ -1387,6 +1578,12 @@ public enum Fastory {
         case refused(FastoryIdentityRevocation)
         /// No verdict was reached: nothing was refused.
         case transient
+
+        /// A 429 or a 5xx: the server asked for time rather than refusing anything.
+        static func serverPaced(_ status: Int?) -> Bool {
+            guard let status else { return false }
+            return status == 429 || (500...599).contains(status)
+        }
 
         /// A re-exchange refused by the API is a refusal; anything else it failed on reached no
         /// verdict.
@@ -1409,21 +1606,40 @@ public enum Fastory {
     /// successor's family with it.
     private static func finishReexchange(
         _ answer: RenewalAnswer,
+        status: Int?,
         mode: FastoryIdentityMode,
         origin: String?,
         config: FastoryConfig,
         generation: Int
     ) {
         guard renewalStillCurrent(generation) else { return }
+        // A 429 or a 5xx paces the activities waiting on this renewal, whoever asked for it (SPEC
+        // § 14.3). Only a renewal the queue asked for stops there: the queue's timer asks again once
+        // the server's delay has run, and a retry armed here would ask sooner. Every other renewal
+        // keeps its own reading of the answer.
+        if RenewalAnswer.serverPaced(status) {
+            activityRenewalPaced = true
+            if renewalAskedByActivities {
+                keepTheLifecyclesRetry()
+                finishRenewal()
+                return
+            }
+        }
         switch answer {
         case .renewed(let session):
             let resolved = FastoryResolvedIdentity(mode: mode, fanId: session.fanId)
             let transition = FastoryIdentityRules.afterResolution(resolved, from: identity)
             _ = swapRefreshToken(nil)
+            let activities = FastoryActivities.renewalResolved(resolved, config: config)
+            landActivitiesIfConfiguredAway(activities, generation: generation)
             apply(transition, config: config) {
-                guard renewalStillCurrent(generation) else { return }
-                store(identity: resolved)
+                guard renewalStillCurrent(generation) else {
+                    landActivitiesIfTheFanMoved(activities, generation: generation)
+                    return
+                }
+                store(renewedIdentity: resolved)
                 adoptDelegatedSession(session, origin: origin ?? "", config: config)
+                FastoryActivities.transitionLanded(activities)
                 // A renewal through the credential is a fresh session whether or not the fan changed,
                 // so the live game re-reads it unconditionally (SPEC § 13.9).
                 FastorySessionPush.broadcast()
@@ -1455,12 +1671,20 @@ public enum Fastory {
     ) {
         let transition = FastoryIdentityRules.afterResolutionFailure(from: identity)
         _ = swapRefreshToken(nil)
+        let revoked = FastoryActivityOwner(identity: identity, config: config)
+        let activities = FastoryActivities.renewalErased()
+        landActivitiesIfConfiguredAway(activities, generation: generation)
         // `apply`'s erasure is asynchronous, so the identity is only actually cleared and the event
         // only fired inside `then` — completing before that would report a revocation that has not
         // happened yet.
         apply(transition, config: config) {
-            guard renewalStillCurrent(generation) else { return }
+            guard renewalStillCurrent(generation) else {
+                landActivitiesIfTheFanMoved(activities, generation: generation)
+                return
+            }
             store(identity: nil)
+            FastoryActivities.transitionLanded(activities)
+            eraseActivitiesIfTheStepGaveWay(activities, ownedBy: revoked)
             // The standing answer was revoked, so a live game must re-ask and get `unavailable`,
             // which is how it learns the fan is gone (SPEC § 13.9).
             FastorySessionPush.broadcast()
@@ -1473,9 +1697,17 @@ public enum Fastory {
     /// fan is signed out the way `logout()` does it, with no event, since nothing was refused and the
     /// host signed no one out (SPEC § 2.6.3).
     private static func signOutWithoutToken(config: FastoryConfig, generation: Int) {
+        let signedOut = FastoryActivityOwner(identity: identity, config: config)
+        let activities = FastoryActivities.renewalErased()
+        landActivitiesIfConfiguredAway(activities, generation: generation)
         apply(FastoryIdentityRules.logout(from: identity), config: config) {
-            guard renewalStillCurrent(generation) else { return }
+            guard renewalStillCurrent(generation) else {
+                landActivitiesIfTheFanMoved(activities, generation: generation)
+                return
+            }
             store(identity: nil)
+            FastoryActivities.transitionLanded(activities)
+            eraseActivitiesIfTheStepGaveWay(activities, ownedBy: signedOut)
             FastorySessionPush.broadcast()
             finishRenewal()
         }
@@ -1488,10 +1720,22 @@ public enum Fastory {
     private static var renewalInFlight: Int?
     private static var renewalFan: FastoryResolvedIdentity?
     private static var renewalOwedToCurrentFan = false
+    /// Whether the renewal in flight was asked for by an attempt to send the activities, and whether
+    /// the server answered it with a 429 or a 5xx.
+    private static var renewalAskedByActivities = false
+    private static var activityRenewalPaced = false
+    /// Whether the renewal owed to the fan who took over was asked for by the activities, and by the
+    /// lifecycle.
+    private static var renewalOwedToActivities = false
+    private static var renewalOwedToLifecycle = false
+    /// Whether one of the lifecycle's own renewals joined the renewal in flight rather than starting one.
+    private static var renewalJoinedByLifecycle = false
     private static var renewalWaiters: [() -> Void] = []
 
-    private static func beginRenewal(generation: Int, completion: (() -> Void)?) {
+    private static func beginRenewal(generation: Int, askedByActivities: Bool, completion: (() -> Void)?) {
         renewalInFlight = generation
+        renewalAskedByActivities = askedByActivities
+        renewalJoinedByLifecycle = false
         renewalFan = identity
         if let completion {
             renewalWaiters.append(completion)
@@ -1500,18 +1744,36 @@ public enum Fastory {
 
     private static func finishRenewal() {
         renewalInFlight = nil
+        renewalAskedByActivities = false
         renewalFan = nil
         renewalOwedToCurrentFan = false
+        renewalOwedToActivities = false
+        renewalOwedToLifecycle = false
+        renewalJoinedByLifecycle = false
         endLaunchWait()
+        FastoryActivities.launchSettled()
         releaseRenewalWaiters()
     }
 
     /// The generation moved on: the renewal in flight answers into nothing, so nothing waits for it.
     private static func abandonRenewals() {
         renewalInFlight = nil
+        renewalAskedByActivities = false
         renewalFan = nil
         renewalOwedToCurrentFan = false
+        renewalOwedToActivities = false
+        renewalOwedToLifecycle = false
+        renewalJoinedByLifecycle = false
+        FastoryActivities.launchSettled()
         releaseRenewalWaiters()
+    }
+
+    /// A renewal the activities' pace holds back arms no retry of its own; a lifecycle renewal that
+    /// joined it meanwhile gets one, and runs later under its own reading.
+    private static func keepTheLifecyclesRetry() {
+        if renewalJoinedByLifecycle {
+            armDelegatedRenewalRetry()
+        }
     }
 
     /// Asked by every step of a renewal before it writes anything. `identify` advances the generation
@@ -1531,6 +1793,9 @@ public enum Fastory {
     /// of starting, and that one answered for nobody: it is still owed.
     private static func renewTheFanWhoTookOver() {
         let owed = renewalOwedToCurrentFan
+        // The queue asked for the fan now in force: the renewal owed to them is the queue's.
+        let askedByActivities = renewalOwedToActivities
+        let lifecycleAsked = renewalOwedToLifecycle
         let waiters = renewalWaiters
         renewalWaiters = []
         finishRenewal()
@@ -1538,7 +1803,35 @@ public enum Fastory {
             waiters.forEach { $0() }
             return
         }
-        renewDelegatedSessionNow { waiters.forEach { $0() } }
+        renewDelegatedSessionNow(askedByActivities: askedByActivities) { waiters.forEach { $0() } }
+        // The lifecycle asked for that fan too: it joins the renewal owed to them.
+        if lifecycleAsked {
+            renewDelegatedSessionNow()
+        }
+    }
+
+    /// A renewal's last step that finds another fan in force under the same generation stores nothing:
+    /// that fan landed in the meantime, so the activity queue's window this step opened is closed here
+    /// rather than left open for the launch. Under a newer generation the transition that moved it is
+    /// still under way and closes the window itself when it lands.
+    private static func landActivitiesIfTheFanMoved(_ activities: Int, generation: Int) {
+        guard generation == sessionGeneration else { return }
+        FastoryActivities.transitionLanded(activities)
+    }
+
+    /// A step that gave way still drops the fan it ends for, and the host may be told so: the fan's
+    /// activities go with them when the queue is theirs (SPEC § 14.2).
+    private static func eraseActivitiesIfTheStepGaveWay(_ activities: Int, ownedBy owner: FastoryActivityOwner?) {
+        guard activities == FastoryActivities.gaveWay else { return }
+        FastoryActivities.erase(ownedBy: owner)
+    }
+
+    /// A replacing `configure` on another thread can close the queue's window between a renewal
+    /// step's check and its hook: the generation has then moved, so the step's last step would land
+    /// nothing. It is landed at once instead; a later transition supersedes it either way.
+    private static func landActivitiesIfConfiguredAway(_ activities: Int, generation: Int) {
+        guard generation != sessionGeneration else { return }
+        FastoryActivities.transitionLanded(activities)
     }
 
     private static func releaseRenewalWaiters() {
@@ -1548,10 +1841,12 @@ public enum Fastory {
     }
 
     /// Every `logout()`, `identify` and replacing `configure` starts a new generation (SPEC § 2.6.3).
-    private static func startNewGeneration() {
-        advanceSessionGeneration()
+    @discardableResult
+    private static func startNewGeneration() -> Int {
+        let generation = advanceSessionGeneration()
         abandonRenewals()
         endLaunchWait()
+        return generation
     }
 
     // MARK: - The launch wait (SPEC § 13.8.2)
@@ -1642,14 +1937,25 @@ public enum Fastory {
             onMain { logout(completion: completion) }
             return
         }
-        advanceSessionGeneration()
+        let generation = advanceSessionGeneration()
+        beginSignOut(generation)
         abandonRenewals()
+        let activities = FastoryActivities.erase()
         let transition = FastoryIdentityRules.logout(from: identity)
+        let fanBefore = identity?.fanId
         // A sign-out wins over a fanId login still in the system browser: cancelling it drives its
         // completion to `.cancelled`, so it cannot re-identify the fan after this logout has run.
         FastoryFanLoginController.shared.cancelInFlight()
         apply(transition, config: config) {
-            store(identity: nil)
+            // An `identify` called after this logout may store its fan before the erasure ends; that
+            // fan stays. A login still open has stored nothing, so it does not keep the previous one.
+            let kept = !dropIdentity(unlessStoredAfter: generation)
+            FastoryActivities.transitionLanded(activities)
+            // The same fan identified again while the erasure ran: the page on screen lost the web data
+            // it was loaded with, and `apply` reloads only on a change of fan.
+            if kept, transition.erasesStorage, let fanBefore, identity?.fanId == fanBefore {
+                reloadOwed = true
+            }
             // logout() revoked the standing answer — a live game re-asks and gets `unavailable`
             // (SPEC § 13.9). The host gets no event: it made the call and already knows.
             FastorySessionPush.broadcast()
@@ -1687,10 +1993,33 @@ public enum Fastory {
         // All of them were built before this transition, so they hold the previous fan's rendered
         // page.
         discardWarmPages()
+        // Counted once, by whichever ends it first, the erasure's completion or its bound; both run
+        // on the main queue.
+        var counted = true
+        let stopCounting = {
+            guard counted else { return }
+            counted = false
+            erasuresRunning -= 1
+        }
+        var reloadsAtBound: Int?
+        let bound = DispatchWorkItem {
+            reloadsAtBound = identityReloads
+            stopCounting()
+            reloadIfOwed()
+        }
+        erasuresRunning += 1
+        erasureBoundSchedule(erasureBound, bound)
         eraseWebsiteData(FastoryIdentityStorage.origins(for: config)) {
+            bound.cancel()
+            stopCounting()
             // Again once the erasure is done: a page that started loading while it ran may have
             // read the previous fan's cookies.
             pageGeneration += 1
+            // A reload let through once the bound passed ran inside this erasure, which may have
+            // removed the session that page adopted, whatever `then` lands.
+            if let reloadsAtBound, reloadsAtBound != identityReloads {
+                reloadOwed = true
+            }
             settle()
         }
     }
@@ -1701,9 +2030,44 @@ public enum Fastory {
     /// whose page asks the bridge for the session again. Anonymous and not identified both carry no
     /// `fanId`, so moving between them reloads nothing, and neither does the same fan identified
     /// again or renewed. A game learns the change from the session-change signal.
+    /// A reload decided while another erasure still runs waits for it, and the surface reloads once,
+    /// when the last erasure ends.
     private static func reloadPresentedHubIfTheFanChanged(from fanBefore: String?) {
-        guard identity?.fanId != fanBefore else { return }
-        presentedSurface?.reloadAfterIdentityChange()
+        if identity?.fanId != fanBefore {
+            reloadOwed = true
+        }
+        reloadIfOwed()
+    }
+
+    private static func reloadIfOwed() {
+        guard reloadOwed, erasuresRunning == 0 else { return }
+        reloadOwed = false
+        guard let surface = presentedSurface else { return }
+        identityReloads += 1
+        surface.reloadAfterIdentityChange()
+    }
+
+    /// The landing of an `identify` a later call superseded, once its erasure ends: it stores nothing
+    /// and announces nothing (SPEC § 2.6.1), and closes its own window over the calls made meanwhile.
+    /// The fan it was replacing lost its session as the answer arrived, so it goes too, as after a
+    /// `logout()` — unless a later call stored it again. That fan kept, the erasure still removed the
+    /// web data the page on screen was loaded with, and `apply` sees no change of fan, so the surface
+    /// reloads once the last erasure ends (SPEC § 7).
+    private static func landSuperseded(
+        _ generation: Int,
+        activities: Int,
+        fanBefore: String?
+    ) {
+        // Dropped before the window closes, as `logout()` does: closing it runs the calls queued
+        // meanwhile, which must not ask a session for the fan going away.
+        let dropped = dropIdentity(unlessStoredAfter: generation)
+        FastoryActivities.transitionLanded(activities)
+        if dropped {
+            // The standing answer went as the answer arrived: a live game re-asks (SPEC § 13.9).
+            FastorySessionPush.broadcast()
+        } else if let fanBefore, identity?.fanId == fanBefore {
+            reloadOwed = true
+        }
     }
 
     // MARK: - Keep-alive, one page per surface
@@ -2051,6 +2415,74 @@ public enum Fastory {
         }
     }
 
+    // MARK: - Activities (SPEC § 14)
+
+    /// Declares one activity of the identified fan — an article read, a video watched, a presence at
+    /// the stadium — for Fastory to credit (SPEC § 14). Returns at once: the activity waits on the
+    /// device, at most 100 of them for 7 days, and is sent as soon as the fan's session and the
+    /// network allow, with no connectivity watching and no permission asked. An activity that leaves
+    /// without a star is reported through `fastoryActivityNotCredited`. Callable from any thread.
+    ///
+    /// `type` is free text, sent as given: not blank, at most 255 UTF-16 code units. `metadata` is a
+    /// JSON object — string keys; strings, finite numbers, booleans, `NSNull`, arrays and objects of
+    /// the same — of at most 4,096 bytes as canonical JSON.
+    ///
+    /// Throws `FastoryActivityError`, and nothing enters the queue, when the SDK is not configured,
+    /// holds no identified fan, or the type or the metadata is refused — in that order.
+    public static func trackActivity(_ type: String, metadata: [String: Any] = [:]) throws {
+        var read = try activityCall()
+        guard let owner = read.owner else { throw FastoryActivityError.fanNotIdentified }
+        guard FastoryActivityValidation.isValid(type: type) else { throw FastoryActivityError.invalidType }
+        guard let text = FastoryActivityValidation.metadataText(metadata) else {
+            throw FastoryActivityError.invalidMetadata
+        }
+        FastoryActivities.betweenReadAndAccept()
+        if FastoryActivities.accept(type: type, metadata: text, owner: owner, transition: read.transition) {
+            return
+        }
+        // A transition began between the read and the queue — another fan, or the same one resolved
+        // again: the fan is read once more, and the call refused only if it moves again.
+        read = try activityCall()
+        guard let current = read.owner,
+              FastoryActivities.accept(type: type, metadata: text, owner: current, transition: read.transition) else {
+            throw FastoryActivityError.fanNotIdentified
+        }
+    }
+
+    /// The fan a call belongs to, and the transition counter read before it: before the
+    /// configuration and the identity, so that a transition starting meanwhile always moves it.
+    private static func activityCall() throws -> (owner: FastoryActivityOwner?, transition: Int) {
+        let read = FastoryActivities.readForCall()
+        guard let config else { throw FastoryActivityError.notConfigured }
+        return (read.landing ?? activityOwner(config: config), read.transition)
+    }
+
+    /// The fan an activity declared now belongs to: the identified fan in force, or a fan stored by an
+    /// earlier launch that the SDK has not read back yet — the call reads it itself rather than
+    /// refusing it, except while the device's protected data is unavailable (SPEC § 14.1). The read
+    /// writes nothing.
+    private static func activityOwner(config: FastoryConfig) -> FastoryActivityOwner? {
+        if let identity {
+            return FastoryActivityOwner(identity: identity, config: config)
+        }
+        if Thread.isMainThread, !protectedDataAvailable() {
+            return nil
+        }
+        return FastoryActivityOwner(identity: FastoryIdentityPersistence.peek(config: config), config: config)
+    }
+
+    /// Renews the fan's session for an attempt to send their activities (SPEC § 14.3), and says
+    /// whether the server answered that renewal with a 429 or a 5xx — which paces the activities'
+    /// triggers instead of revoking the fan.
+    static func renewForActivities(_ completion: @escaping (_ paced: Bool) -> Void) {
+        activityRenewalPaced = false
+        renewDelegatedSessionNow(askedByActivities: true) {
+            let paced = activityRenewalPaced
+            activityRenewalPaced = false
+            completion(paced)
+        }
+    }
+
     // MARK: - The bridge reply channel (SPEC §13.8)
 
     /// What the SDK answers the next time a web surface asks for `type` over the bridge — the fan
@@ -2082,6 +2514,8 @@ public enum Fastory {
         stateLock.lock()
         storedConfig = nil
         storedIdentity = nil
+        storedIdentityGeneration = 0
+        storedSignOutGeneration = nil
         storedDelegatedSessionToken = nil
         storedDelegatedOrigin = nil
         storedHostTokenProvider = nil
@@ -2106,6 +2540,11 @@ public enum Fastory {
         renewalInFlight = nil
         renewalFan = nil
         renewalOwedToCurrentFan = false
+        renewalAskedByActivities = false
+        activityRenewalPaced = false
+        renewalOwedToActivities = false
+        renewalOwedToLifecycle = false
+        renewalJoinedByLifecycle = false
         renewalWaiters.removeAll()
         launchBound?.cancel()
         launchBound = nil
@@ -2153,6 +2592,11 @@ public enum Fastory {
         }
         FastoryWorkspaceResolver.shared.applicationId = { Bundle.main.bundleIdentifier }
         identityGeneration = 0
+        erasuresRunning = 0
+        reloadOwed = false
+        identityReloads = 0
+        // A no-op, like the erase below: a bound left armed by a case would fire into a later one.
+        erasureBoundSchedule = { _, _ in }
         pageGeneration = 0
         // Unlike the request seams, the erase resets to a no-op rather than the real eraser: a
         // per-origin erase on the test host's data store takes seconds, long enough to time out a
@@ -2165,6 +2609,7 @@ public enum Fastory {
         }
         FastoryWorkspaceResolver.shared.reset()
         FastoryBridgeResponder.revokeAll()
+        FastoryActivities.reset()
     }
 
     private static func observeMemoryPressureOnce() {

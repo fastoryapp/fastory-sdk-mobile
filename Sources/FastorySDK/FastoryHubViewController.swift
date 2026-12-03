@@ -35,23 +35,42 @@ enum NavigationErrorClassifier {
     }
 }
 
-/// The band the container leaves under the status bar has to contrast with the bar's own text. The
-/// hub shows this colour there and, in landscape, on the side edges the system reserves, but not at
-/// the bottom, where its page runs to the edge; the panel shows it over the home indicator as well.
-/// When the host lets view controllers decide, the hub's default style and the system background
-/// agree by construction, in either appearance. A host that switches view-controller-based
-/// appearance off keeps its own style over the hub — light text over a dark brand, or whatever its
-/// current screen last set — so the band follows that style instead.
+/// The band the container leaves under the status bar has to contrast with the bar's own text. Both
+/// surfaces show this colour there and, in landscape, on the side edges the system reserves, but not
+/// at the bottom, where their page runs to the edge. When the host lets view controllers decide, the
+/// band takes the colour the page declares as its theme colour (`<meta name="theme-color">`), and the
+/// status bar text follows that colour; a page that declares none keeps the system background and
+/// the default style, which agree by construction in either appearance. A host that switches
+/// view-controller-based appearance off keeps its own style over the surface — light text over a dark
+/// brand, or whatever its current screen last set — so the band follows that style instead, whatever
+/// the page declares.
 enum FastoryStatusBarBand {
-    static func color(forcedStyle: UIStatusBarStyle?) -> UIColor {
+    static func color(forcedStyle: UIStatusBarStyle?, pageTheme: UIColor? = nil) -> UIColor {
         switch forcedStyle {
         case .lightContent:
             return .black
         case .darkContent:
             return .white
-        default:
+        case .some:
             return .systemBackground
+        case nil:
+            // A translucent colour would let the host's screen show through the band.
+            guard let pageTheme, pageTheme.cgColor.alpha >= 1 else { return .systemBackground }
+            return pageTheme
         }
+    }
+
+    /// The status bar style that reads best over `color`: dark text once its relative luminance
+    /// passes the point where black contrasts more than white does.
+    static func style(over color: UIColor, traits: UITraitCollection) -> UIStatusBarStyle {
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+        let resolved = color.resolvedColor(with: traits)
+        guard resolved.getRed(&red, green: &green, blue: &blue, alpha: &alpha) else { return .default }
+        func linear(_ channel: CGFloat) -> CGFloat {
+            channel <= 0.04045 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
+        }
+        let luminance = 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+        return luminance > 0.179 ? .darkContent : .lightContent
     }
 
     /// The style the host imposes on the scene `view` is shown in, nil when view controllers decide.
@@ -138,6 +157,12 @@ final class FastoryHubViewController: UIViewController {
     /// anything: with a game sheet up the container itself only starts leaving turns later, and an
     /// opening asked for right after `close()` must already see it as going.
     private var leaveRequested = false
+    /// Follows the theme colour the page declares, which arrives with its document and may change
+    /// with it; released with the page when the surface goes back to the warm slot.
+    private var themeColorObservation: NSKeyValueObservation?
+    private var bandStatusBarStyle: UIStatusBarStyle = .default
+
+    override var preferredStatusBarStyle: UIStatusBarStyle { bandStatusBarStyle }
 
     /// The surface is on its way out, whoever asked: the host through `close()`, or the fan.
     var isLeaving: Bool { leaveRequested || presentationEnded }
@@ -226,6 +251,10 @@ final class FastoryHubViewController: UIViewController {
         setupLoadingIndicator()
         setupErrorView()
         setupCloseButton()
+        themeColorObservation = webView.observe(\.themeColor) { [weak self] _, _ in
+            guard let self, self.viewIfLoaded?.window != nil else { return }
+            self.paintBand()
+        }
         if surface == .hub {
             // Covers the cold-open path (no warm hub yet) and keeps discovery running on every
             // hub load, including retries; harmless re-watch when the hub was prewarmed. The games
@@ -241,9 +270,22 @@ final class FastoryHubViewController: UIViewController {
     /// the scene and its status bar style are only readable from here on.
     override func viewIsAppearing(_ animated: Bool) {
         super.viewIsAppearing(animated)
-        view.backgroundColor = FastoryStatusBarBand.color(
-            forcedStyle: FastoryStatusBarBand.forcedStyle(view)
+        paintBand()
+    }
+
+    private func paintBand() {
+        let forcedStyle = FastoryStatusBarBand.forcedStyle(view)
+        let band = FastoryStatusBarBand.color(
+            forcedStyle: forcedStyle,
+            pageTheme: forcedStyle == nil ? webView.themeColor : nil
         )
+        view.backgroundColor = band
+        let style = forcedStyle == nil && band != .systemBackground
+            ? FastoryStatusBarBand.style(over: band, traits: traitCollection)
+            : .default
+        guard style != bandStatusBarStyle else { return }
+        bandStatusBarStyle = style
+        setNeedsStatusBarAppearanceUpdate()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -293,6 +335,8 @@ final class FastoryHubViewController: UIViewController {
             // entry point.
             webView.navigationDelegate = nil
             webView.uiDelegate = nil
+            themeColorObservation?.invalidate()
+            themeColorObservation = nil
             webView.removeFromSuperview()
             // A resolution still in flight — a reload for a fan who identified while the hub was on
             // screen — would load its handoff into a page already back in the slot, kept under the
@@ -328,21 +372,15 @@ final class FastoryHubViewController: UIViewController {
         }
     }
 
-    /// Whether the page runs under the home indicator rather than stopping at the safe area. Only the
-    /// hub's page keeps its own content clear of the indicator; the panel's pads nothing for it, so a
-    /// tab bar or an input field at its foot would sit under the indicator.
-    private var runsToBottomEdge: Bool { surface == .hub }
-
     /// The top and the sides are kept out of the system bars natively rather than left to the page's
     /// `env(safe-area-inset-*)`: WebKit hands a page its insets only after its first layout when the
     /// load started off screen, which a warmed-up page always did, so the page painted its first
     /// frame under the status bar and stayed there until something made WebKit send them.
     ///
-    /// The bottom depends on the surface. The hub's page runs to the bottom edge, with no band under
+    /// The bottom is left to the page on both surfaces: it runs to the bottom edge, with no band under
     /// the home indicator, and keeps its last content clear of the indicator through
-    /// `env(safe-area-inset-bottom)`. The panel's page stops at the safe area and reads no bottom
-    /// inset. The scroll view adjusts nothing on either: an inset it absorbed would never reach the
-    /// page, or would reach it twice.
+    /// `env(safe-area-inset-bottom)`. The scroll view adjusts nothing: an inset it absorbed would
+    /// never reach the page, or would reach it twice.
     private func setupWebView() {
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -351,9 +389,7 @@ final class FastoryHubViewController: UIViewController {
         let safeArea = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             webView.topAnchor.constraint(equalTo: safeArea.topAnchor),
-            webView.bottomAnchor.constraint(
-                equalTo: runsToBottomEdge ? view.bottomAnchor : safeArea.bottomAnchor
-            ),
+            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             webView.leadingAnchor.constraint(equalTo: safeArea.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: safeArea.trailingAnchor)
         ])
@@ -397,7 +433,7 @@ final class FastoryHubViewController: UIViewController {
     private func setupErrorView() {
         errorView = FastoryErrorView.install(
             in: view,
-            coversBottomEdge: runsToBottomEdge,
+            coversBottomEdge: true,
             actions: [FastoryErrorView.retryButton { [weak self] in self?.retryHub() }]
         )
     }

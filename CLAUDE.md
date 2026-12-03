@@ -26,12 +26,14 @@ Sources/FastorySDK/    # the Swift core that package compiles
 
 **Three channels, one version.** The Flutter plugin and the Swift package ship from the
 same commit of this repository, so `flutter/fastory_sdk/` and `Sources/FastorySDK/` are the same behaviour reached two
-ways — the plugin bundles the same core under `flutter/fastory_sdk/ios/Classes/`. Each
-release carries **two tags** on that commit: `sdk-vX.Y.Z` for Flutter, and the bare `X.Y.Z`, which is
-the only form SwiftPM resolves. `Package.swift` sits at the root because SwiftPM cannot resolve a
-package held in a subdirectory; `flutter/` falls outside every declared target path, so the two never
-see each other. The third channel is not in this repository: the same release publishes the Kotlin
-core the plugin bundles under `flutter/fastory_sdk/android/` as the Android library
+ways — the plugin bundles the same core under `flutter/fastory_sdk/ios/fastory_sdk/Sources/fastory_sdk/`,
+which its own `Package.swift` and its podspec both compile, so Flutter resolves it through Swift
+Package Manager or CocoaPods alike. Each release carries **two tags** on that commit: `sdk-vX.Y.Z`
+for Flutter, and the bare `X.Y.Z`, which is the only form SwiftPM resolves. The native
+`Package.swift` sits at the root because SwiftPM cannot resolve a package held in a subdirectory;
+`flutter/` falls outside every declared target path, so the two never see each other, and the
+plugin's package is one only Flutter adds to an app. The third channel is not in this repository:
+the same release publishes the Kotlin core the plugin bundles under `flutter/fastory_sdk/android/` as the Android library
 `io.fastory:fastory-sdk` on Maven Central, at the same version.
 
 ## Integrating
@@ -42,9 +44,9 @@ Add the plugin as a git dependency pinned to a release tag:
 dependencies:
   fastory_sdk:
     git:
-      url: https://github.com/KrashStudio/fastory-sdk-mobile
+      url: https://github.com/fastoryapp/fastory-sdk-mobile
       path: flutter/fastory_sdk
-      ref: sdk-v0.5.2
+      ref: sdk-v0.6.0
 ```
 
 A native Android app adds the library from Maven Central instead, pinned to the exact version — and
@@ -52,24 +54,26 @@ never alongside the plugin, whose bundled copy of the same classes would collide
 
 ```kotlin
 dependencies {
-    implementation("io.fastory:fastory-sdk:0.5.2")
+    implementation("io.fastory:fastory-sdk:0.6.0")
 }
 ```
 
-Public API surface (normative in `SPEC.md §2`): **8 methods** — `Fastory.configure(FastoryConfig)`,
+Public API surface (normative in `SPEC.md §2`): **9 methods** — `Fastory.configure(FastoryConfig)`,
 `Fastory.openGames()`, since 0.5.0 `Fastory.openMembership({String? sequenceId})`,
 `Fastory.close()`, since 0.4.0 `Fastory.identify(FastoryIdentity)` +
-`Fastory.logout()`, since 0.4.0 `Fastory.setBridgeReply(type, payload)`, and since 0.5.0
-`Fastory.setHostTokenProvider(provider)` — and **11 events** on
+`Fastory.logout()`, since 0.4.0 `Fastory.setBridgeReply(type, payload)`, since 0.5.0
+`Fastory.setHostTokenProvider(provider)`, and since 0.6.0 `Fastory.trackActivity(type, {metadata})` —
+and **12 events** on
 `Fastory.events` (`FastoryHubOpened`, `FastoryHubClosed`, since 0.5.0 `FastoryMembershipOpened` and
 `FastoryMembershipClosed`, `FastoryGameOpened(slug)`,
 `FastoryGameClosed`, `FastoryExternalLink(url)`, since 0.4.0 `FastoryBridgeMessage(type, payload)`,
 `FastoryIdentityResolved(mode, fanId)`,
-`FastorySurfaceLoadFailed(surface, reason, code, statusCode)` and since 0.5.0
-`FastoryIdentityRevoked(reason, code)`).
+`FastorySurfaceLoadFailed(surface, reason, code, statusCode)`, since 0.5.0
+`FastoryIdentityRevoked(reason, code)` and since 0.6.0
+`FastoryActivityNotCredited(activityType, metadata, reason, code)`).
 An opening event announces a surface whose page loaded: a hub or game that failed emits
 `FastorySurfaceLoadFailed` and no opening — and therefore no closing — event (`SPEC.md` § 9.1).
-Minimum platforms: iOS 15.0, Android `minSdk 24`, Flutter ≥ 3.10 (Dart ≥ 3.0); the Android library
+Minimum platforms: iOS 15.0, Android `minSdk 24`, Flutter ≥ 3.44 (Dart ≥ 3.12); the Android library
 is built and tested with AGP 8.2, Kotlin 1.9 and a JDK 17 toolchain.
 
 **Upgrading from 0.3.0 to 0.4.x costs a host exactly three things** (`SPEC.md` § 10, `CHANGELOG.md`

@@ -44,9 +44,9 @@ internal object FastorySessionPush {
      */
     fun emitsSignal(trigger: String): Boolean = when (trigger) {
         "session_renewed", "session_revoked", "logout",
-        "identify_different_fan", "host_set", "host_clear",
+        "identify_different_fan", "identify_same_fan", "host_set", "host_clear",
         "identify_resolution_failed_over_fan" -> true
-        "identify_same_fan", "configure_replace", "identify_preflight_rejected",
+        "configure_replace", "identify_preflight_rejected", "identify_anonymous_again",
         "identify_resolution_failed_no_fan" -> false
         else -> false
     }

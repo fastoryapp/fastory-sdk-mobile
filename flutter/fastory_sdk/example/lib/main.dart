@@ -1,8 +1,9 @@
 import 'dart:async';
 
 import 'package:fastory_sdk/fastory_sdk.dart';
-// material_ui, which replaces this import, requires a newer Flutter than this plugin's minimum
-// (3.10), so the example keeps Flutter's bundled Material library.
+// material_ui, which replaces this import, would be the example's only dependency besides the
+// plugin, so it keeps Flutter's bundled Material library, which every Flutter the plugin supports
+// still ships.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show PlatformException;
@@ -18,7 +19,7 @@ const Color kClubRed = Color(0xFFE5484D);
 const String kClubPlatform = 'Flutter';
 
 // The SDK version this package ships, kept in step with the plugin's pubspec.yaml.
-const String kDeclaredSdkVersion = '0.5.2';
+const String kDeclaredSdkVersion = '0.6.0';
 
 // Pointing the demo at a real fanzone needs a real publishable key, and a key must
 // never reach a commit. Run with `--dart-define-from-file=fastory.local.json` (that
@@ -45,6 +46,10 @@ const String kMembershipSequenceId =
 const String kSampleFanToken = 'demo-fan-token';
 const String kSampleHostTokenJwt =
     'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vLWZhbiJ9.not-a-real-signature';
+
+// The activity trackActivity() declares: a type of the host's choosing, with its metadata.
+const String kSampleActivityType = 'article_read';
+const Map<String, Object?> kSampleActivityMetadata = <String, Object?>{'articleId': 'a-123'};
 
 // The hub covers the whole screen, so close() is unobservable unless it is armed beforehand.
 const Duration kAutoCloseDelay = Duration(seconds: 3);
@@ -414,16 +419,17 @@ class SdkConsoleState extends State<SdkConsole> {
   @override
   void initState() {
     super.initState();
-    // Configured through the same path as every control, so a bad FASTORY_ENVIRONMENT shows up in
-    // the console instead of killing the app.
-    unawaited(_configure(null));
     // onError matters as much as the data: an error on the event channel is a failure of a public
     // part of the surface, and without it that failure would surface as an unhandled zone error —
-    // invisible in the console, which is the one place a tester looks.
+    // invisible in the console, which is the one place a tester looks. Listening comes before
+    // configure: an activity reported as the SDK reads its queue back is not sent twice.
     _eventsSubscription = Fastory.events.listen(
       _onEvent,
       onError: (Object error) => _fail('events', _codeOf(error)),
     );
+    // Configured through the same path as every control, so a bad FASTORY_ENVIRONMENT shows up in
+    // the console instead of killing the app.
+    unawaited(_configure(null));
   }
 
   @override
@@ -595,6 +601,11 @@ class SdkConsoleState extends State<SdkConsole> {
       FastoryIdentityRevoked(:final reason, :final code) => (
           name: 'identityRevoked',
           detail: 'reason=${reason.name}${code != null ? ' · code=$code' : ''}',
+        ),
+      FastoryActivityNotCredited(:final activityType, :final reason, :final code) => (
+          name: 'activityNotCredited',
+          detail: 'activityType=$activityType · reason=${reason.wireValue}'
+              '${code != null ? ' · code=$code' : ''}',
         ),
     };
   }
@@ -773,6 +784,16 @@ class SdkConsoleState extends State<SdkConsole> {
     if (ok && mounted) setState(() => _hostTokenProviderSet = enabled);
   }
 
+  /// Declares the sample activity for the identified fan. The call returns at once, network or
+  /// not; an activity that earns no star comes back later as an activityNotCredited event.
+  Future<void> _trackActivity() async {
+    await _call(
+      'trackActivity',
+      '$kSampleActivityType · $kSampleActivityMetadata',
+      () => Fastory.trackActivity(kSampleActivityType, metadata: kSampleActivityMetadata),
+    );
+  }
+
   /// A resolved `fanId` or `hostToken` sets the answer to the session it minted — over a hand-set
   /// value, and for the same fan again too. A resolved `anonymous` drops it when it replaces an
   /// identified fan, and leaves it alone otherwise: from no identity there is no previous fan for it
@@ -861,21 +882,21 @@ class SdkConsoleState extends State<SdkConsole> {
         _ConsoleSection(
           title: 'Runtime',
           children: <Widget>[
-            const _ValueLine(label: 'sdk version', value: kDeclaredSdkVersion),
-            const _ValueLine(label: 'environment', value: kEnvironmentName),
-            _ValueLine(label: 'identifier', value: kIdentifierInUse),
-            _ValueLine(label: 'locale', value: kLocale.isEmpty ? '—' : kLocale),
-            _ValueLine(label: 'prewarm', value: prewarmLabel(kPrewarm)),
-            const _ValueLine(
+            const _ConsoleRow(label: 'sdk version', value: kDeclaredSdkVersion),
+            const _ConsoleRow(label: 'environment', value: kEnvironmentName),
+            _ConsoleRow(label: 'identifier', value: kIdentifierInUse),
+            _ConsoleRow(label: 'locale', value: kLocale.isEmpty ? '—' : kLocale),
+            _ConsoleRow(label: 'prewarm', value: prewarmLabel(kPrewarm)),
+            const _ConsoleRow(
               label: 'handles login requests',
               value: kHandlesLoginRequests ? 'yes' : 'no',
             ),
-            _ValueLine(label: 'configured', value: _configured ? 'yes' : 'no'),
+            _ConsoleRow(label: 'configured', value: _configured ? 'yes' : 'no'),
             const _ActionRow(
               children: <Widget>[
                 // Present and disabled with the reason on screen: an absent control reads as an
                 // oversight, a disabled one reads as a decision.
-                _Action(label: 'configure() off the main thread', onPressed: null),
+                _ConsoleButton(label: 'configure() off the main thread', onPressed: null),
               ],
             ),
             const _Hint(
@@ -896,8 +917,8 @@ class SdkConsoleState extends State<SdkConsole> {
           children: <Widget>[
             _ActionRow(
               children: <Widget>[
-                _Action(label: 'openGames()', onPressed: _busy ? null : openHub),
-                _Action(
+                _ConsoleButton(label: 'openGames()', onPressed: _busy ? null : openHub),
+                _ConsoleButton(
                   label: 'close()',
                   onPressed: _busy
                       ? null
@@ -923,7 +944,7 @@ class SdkConsoleState extends State<SdkConsole> {
         _ConsoleSection(
           title: 'Membership',
           children: <Widget>[
-            _ValueLine(
+            _ConsoleRow(
               label: 'sequence',
               value: kMembershipSequenceId.isEmpty
                   ? 'none — set FASTORY_MEMBERSHIP_SEQUENCE_ID'
@@ -931,11 +952,11 @@ class SdkConsoleState extends State<SdkConsole> {
             ),
             _ActionRow(
               children: <Widget>[
-                _Action(
+                _ConsoleButton(
                   label: 'openMembership()',
                   onPressed: _busy ? null : openMembership,
                 ),
-                _Action(
+                _ConsoleButton(
                   // The reason is on the label rather than only in the hint below: a control that
                   // does nothing and says nothing reads as a broken demo.
                   label: kMembershipSequenceId.isEmpty
@@ -964,7 +985,7 @@ class SdkConsoleState extends State<SdkConsole> {
         _ConsoleSection(
           title: 'Appearance',
           children: <Widget>[
-            _ValueLine(label: 'theme hint', value: _theme?.name ?? 'none'),
+            _ConsoleRow(label: 'theme hint', value: _theme?.name ?? 'none'),
             _ActionRow(
               children: <Widget>[
                 for (final FastoryTheme? option in <FastoryTheme?>[
@@ -972,7 +993,7 @@ class SdkConsoleState extends State<SdkConsole> {
                   FastoryTheme.light,
                   FastoryTheme.dark,
                 ])
-                  _Action(
+                  _ConsoleButton(
                     label: option?.name ?? 'none',
                     selected: _theme == option,
                     onPressed:
@@ -991,7 +1012,7 @@ class SdkConsoleState extends State<SdkConsole> {
         _ConsoleSection(
           title: 'Identity',
           children: <Widget>[
-            _ValueLine(
+            _ConsoleRow(
               label: 'resolved',
               value: _identity == null
                   ? 'none'
@@ -1000,15 +1021,15 @@ class SdkConsoleState extends State<SdkConsole> {
             _ActionRow(
               children: <Widget>[
                 for (final IdentityModeOption mode in kIdentityModes)
-                  _Action(
+                  _ConsoleButton(
                     label: mode.label,
                     onPressed: _busy ? null : () => unawaited(_identify(mode)),
                   ),
-                _Action(
+                _ConsoleButton(
                   label: 'logout()',
                   onPressed: _busy ? null : () => unawaited(_logout()),
                 ),
-                _Action(
+                _ConsoleButton(
                   label: _hostTokenProviderSet
                       ? 'clear setHostTokenProvider()'
                       : 'setHostTokenProvider()',
@@ -1018,9 +1039,13 @@ class SdkConsoleState extends State<SdkConsole> {
                             _setHostTokenProvider(!_hostTokenProviderSet),
                           ),
                 ),
+                _ConsoleButton(
+                  label: 'trackActivity()',
+                  onPressed: _busy ? null : () => unawaited(_trackActivity()),
+                ),
               ],
             ),
-            _ValueLine(
+            _ConsoleRow(
               label: 'host-token provider',
               value: _hostTokenProviderSet ? 'registered' : 'none',
             ),
@@ -1029,14 +1054,18 @@ class SdkConsoleState extends State<SdkConsole> {
               'with login_cancelled. hostToken sends a sample assertion signed by nobody, so the '
               'exchange refuses it with identify_rejected. Both need a publishable key: on the '
               'placeholder slug they answer identify_mode_unavailable. setHostTokenProvider registers the closure the SDK calls back to renew a delegated '
-              'session; a FastoryIdentityRevoked event returns the fan to anonymous when it cannot.',
+              'session; a FastoryIdentityRevoked event returns the fan to anonymous when it cannot. '
+              'trackActivity() declares a sample activity, $kSampleActivityType, for the identified '
+              'fan, and answers fan_not_identified when there is none; the SDK keeps it on the device '
+              'until it can be sent, and one that earns no star comes back as a '
+              'FastoryActivityNotCredited event with its reason.',
             ),
           ],
         ),
         _ConsoleSection(
           title: 'Bridge reply',
           children: <Widget>[
-            _ValueLine(
+            _ConsoleRow(
               label: 'standing answer',
               value: _standingAnswer.label,
             ),
@@ -1046,11 +1075,11 @@ class SdkConsoleState extends State<SdkConsole> {
             ),
             _ActionRow(
               children: <Widget>[
-                _Action(
+                _ConsoleButton(
                   label: 'setBridgeReply()',
                   onPressed: _busy ? null : () => unawaited(_setUserToken()),
                 ),
-                _Action(
+                _ConsoleButton(
                   label: 'clear',
                   onPressed:
                       _busy ? null : () => unawaited(_setBridgeReply(null)),
@@ -1074,7 +1103,7 @@ class SdkConsoleState extends State<SdkConsole> {
         _ConsoleSection(
           title: 'Last message',
           children: <Widget>[
-            _ValueLine(
+            _ConsoleRow(
               label: 'from web',
               value: _lastMessage ?? 'nothing received yet',
             ),
@@ -1091,22 +1120,22 @@ class SdkConsoleState extends State<SdkConsole> {
         _ConsoleSection(
           title: 'Last error',
           children: <Widget>[
-            _ValueLine(
+            _ConsoleRow(
               label: 'code',
               value: _lastFailure?.code ?? 'none',
               tone: _lastFailure == null ? null : kClubRed,
             ),
-            _ValueLine(label: 'call', value: _lastFailure?.call ?? '—'),
+            _ConsoleRow(label: 'call', value: _lastFailure?.call ?? '—'),
           ],
         ),
         _ConsoleSection(
           title: 'Activity',
           children: <Widget>[
             if (_activity.isEmpty)
-              const _ValueLine(label: 'log', value: 'nothing yet')
+              const _ConsoleRow(label: 'log', value: 'nothing yet')
             else
               for (final ActivityEntry entry in _activity)
-                _ValueLine(
+                _ConsoleRow(
                   label: '${entry.at} ${entry.glyph}',
                   value: '${entry.name} — ${entry.detail}',
                   tone: entry.glyph == kGlyphFailure ? kClubRed : null,
@@ -1363,8 +1392,8 @@ class _ConsoleSection extends StatelessWidget {
   }
 }
 
-class _ValueLine extends StatelessWidget {
-  const _ValueLine({
+class _ConsoleRow extends StatelessWidget {
+  const _ConsoleRow({
     required this.label,
     required this.value,
     this.tone,
@@ -1423,8 +1452,8 @@ class _ActionRow extends StatelessWidget {
   }
 }
 
-class _Action extends StatelessWidget {
-  const _Action({
+class _ConsoleButton extends StatelessWidget {
+  const _ConsoleButton({
     required this.label,
     required this.onPressed,
     this.selected = false,

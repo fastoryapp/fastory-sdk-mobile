@@ -4,6 +4,135 @@ All notable changes to the Fastory Mobile SDK are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · Versioning: [SemVer](https://semver.org),
 tags `sdk-vX.Y.Z`.
 
+## 0.6.0
+
+Your app can now declare its fan's activities on all three channels, for Fastory to credit even
+offline; the Flutter plugin resolves through Swift Package Manager and leaves its Kotlin to your
+build; and the last `identify`, `logout()` or `configure` you call now decides which fan is
+identified.
+
+### Breaking
+
+- **The plugin needs Flutter 3.44 or later (Dart 3.12), up from 3.10 (Dart 3.0).** On an older
+  Flutter, `flutter pub get` refuses this version: upgrade Flutter, or stay on the previous release
+  until you can. Flutter 3.44 is the first release whose Gradle plugin applies the Kotlin Gradle
+  plugin for a plugin that does not apply it itself — what this plugin now relies on, see *Fixed*.
+  The native iOS and Android channels are not concerned.
+- **Dart: `FastoryEvent` gains `FastoryActivityNotCredited`.** `FastoryEvent` is sealed, so an
+  exhaustive `switch` over it with no `default:` stops compiling until you add a case for the new
+  event, or a `default:`. Nothing you already call changes.
+
+### Added
+
+- **Native iOS: your app can declare its fan's activities, to be credited even offline.**
+  `Fastory.trackActivity(_:metadata:)` declares one activity of the identified fan — an article
+  read, a video watched, a presence at the stadium — and returns at once. The SDK keeps up to 100 of
+  them for 7 days on the device, for that fan, and sends each one with the fan's session as soon as
+  it can: after each call, when the app becomes active, and on a timer from 30 seconds to 15
+  minutes, with no connectivity watching and no new permission. An activity sent twice is credited
+  once. A refused call throws a `FastoryActivityError` carrying its `code`; an activity that leaves
+  without a star — a daily cap, no season in progress, a refusal, a full queue, 7 days without
+  being sent — is reported once through `fastoryActivityNotCredited(_:)`, a new
+  `FastoryEventsDelegate` method with an empty default, so your delegate keeps compiling.
+  `logout()` and a change of fan erase the queue without reporting it (spec § 14).
+- **Flutter: `Fastory.trackActivity(type, metadata: …)` declares an activity of the identified fan
+  for Fastory to credit, network or not.** It completes at once; the SDK keeps the activity on the
+  device for that fan — at most 100 activities, each for 7 days — and sends it while the app is in
+  the foreground, retrying on a timer, with no network watching and no new permission. A refusal is
+  a `PlatformException` carrying `not_configured`, `fan_not_identified`, `invalid_activity_type` or
+  `invalid_activity_metadata`. `FastoryActivityNotCredited` reports each activity that earned no
+  star, with its `FastoryActivityNotCreditedReason`: a daily cap, no season in progress, a refusal,
+  a full queue or an activity that waited too long. See *Activities* in the plugin README.
+- **The plugin resolves through Swift Package Manager on iOS.** `flutter build ios` no longer prints
+  *"The following plugins do not support Swift Package Manager for ios"* for `fastory_sdk`, nor
+  announces that it will become an error, and the plugin no longer needs CocoaPods: an app on Swift
+  Package Manager — Flutter's default since 3.44 — whose other plugins do not need it either builds
+  without CocoaPods installed. Nothing to change on your side: Flutter picks the
+  plugin's package up at the next build, and an app that resolved it through CocoaPods is switched
+  over by that build. CocoaPods remains supported: with Swift Package Manager disabled, the podspec
+  resolves as before.
+- **Native Android: `Fastory.trackActivity(type, metadata)` declares your fan's activities, and
+  Fastory credits them, network or not.** The call returns at once; the SDK keeps up to 100
+  activities for 7 days on the device, across app restarts, and sends each one as soon as your fan's
+  session and the network allow — with no new permission and no connectivity watching — under an
+  identifier of its own, so an activity sent again is credited once. Your
+  `FastoryEventsListener.onActivityNotCredited` hears of each activity that earned no star, with its
+  reason. A refused call throws `FastoryActivityException` carrying its `code`. See the integration
+  guide's *Activities* section (spec § 14).
+
+### Changed
+
+- **On iOS the membership panel runs to the bottom edge of the screen, like the hub.** It used to
+  end above the home indicator, on a plain band — black in dark mode, white in light mode — that
+  showed under the panel's page. The panel now reaches the bottom edge, its page keeping its last
+  content clear of the indicator itself, and its error view reaches that edge too, its message and
+  Retry still centred in the safe area. The top and the sides do not change (spec § 8). Nothing
+  changes in your code.
+- **On iOS the band under the status bar takes the page's colour.** On the hub and the membership
+  panel, the strip behind the time and the battery was white in light mode and black in dark mode,
+  whatever the page's colours. It now takes the colour the page declares as its theme colour — the
+  club's colour at the top of the panel — and the status bar text turns light or dark to stay
+  legible over it. A page that declares no colour keeps the plain band, and an app that sets the
+  status bar style itself keeps the band it had (spec § 8). Nothing changes in your code.
+
+### Fixed
+
+- **A game left open no longer stays anonymous, or keeps a session our servers refuse, after you
+  identify the same fan again.** A game reads the fan's session when it loads, and the SDK told it to
+  read it again when you identified a different fan, never the same one. So a game opened while your
+  fan had no session — restored at launch with a session that never came back, or after you cleared
+  the bridge answer with `setBridgeReply` — stayed anonymous after you identified them again. And a
+  game opened before a new `FastoryFanId()` sign-in of the same fan kept the session it had read,
+  which that sign-in ends on our servers. Every `identify` that gives the fan a session now tells the
+  open games to read it again, whether or not the fan changed (spec § 13.9.2), so a game opened
+  anonymous turns signed in without being reopened. Everything else a same-fan `identify` does is
+  unchanged: no open hub or panel reloads, and `identityResolved` arrives exactly as before. If you
+  call `identify` for the same fan repeatedly, each open game asks for its session again each time.
+  Nothing changes in your code.
+- **Building an Android host no longer warns about the plugin's Kotlin setup.** `flutter build apk`
+  printed *"Your app uses the following plugins that apply Kotlin Gradle Plugin (KGP): fastory_sdk"*,
+  a deprecation Flutter has announced will become a build failure, and an app that turned
+  `android.builtInKotlin` on failed to build with the plugin. The plugin now leaves its Kotlin to your
+  build — Flutter's Gradle plugin, or AGP's built-in Kotlin — so the warning is gone, both settings
+  build, and the build keeps working once Flutter makes the warning an error. Nothing to change in
+  your Gradle files.
+- **On iOS, a fan you identify right after `logout()` stays identified.** `logout()` completes once
+  it has erased the fan's web data, which can take a moment. An `identify` that resolved within that
+  moment reported success, and then the sign-out's end left no fan identified: `Fastory.identity`
+  read `nil`, no event said so, and the fan's activities waited without being sent. An `identify`
+  you call after `logout()` now decides: the fan it identified stays identified, and a hub or
+  membership panel on screen reloads signed in as that fan (spec § 2.6.1). Android was not
+  affected. Nothing changes in your code.
+- **An `identify` answer that arrives after a later call no longer changes the fan identified.**
+  When an `identify` was still waiting for our servers, or for the system browser, and you called
+  `logout()`, `identify` again or `configure` with another configuration, its late answer still
+  applied: a success could sign back in the fan you had just signed out, with its session and an
+  `identityResolved`, and a failure could sign out the fan you identified after it. The last call now
+  decides: the late answer changes nothing and emits no event, and its completion still reports that
+  call's own outcome — so read the identity in force from `Fastory.identity` on iOS and Android once
+  your latest call has completed, or from that call. The fan that late answer was replacing may stay
+  signed out until you identify it again, and an `identify` refused before it starts supersedes
+  nothing. On iOS, a fan you identify again right after `logout()` is announced with
+  `identityResolved`, as on Android (spec § 2.6.1), and so is an anonymous `identify` right after a
+  `logout()` from anonymous. Nothing changes in your code.
+- **A hub or membership panel on screen reloads once, after the last identity change.** When
+  identity calls overlapped, the surface on screen could reload while another call was still
+  clearing the fan's web data — on Android, a fan identified right after `logout()` did — and lose
+  the session the page had just adopted. It now reloads once, as the fan in force, when the last
+  clearing completes; a clearing still running after 10 seconds stops delaying the reload another
+  change owes (spec § 7). Nothing changes in your code.
+
+### Known limitation
+
+- **On Android, the `fanId` sign-in never completes when your `applicationId` contains an
+  underscore (`_`).** `flutter create` gives one to every project whose name has one, for example
+  `com.example.my_app`. The return address of the sign-in is built from your application id, and a
+  URL scheme cannot contain `_`, so the browser's sign-in page never hands the fan back to your app:
+  it stays on its loading screen, and `identify` ends with `login_cancelled` minutes later. Until a
+  later version handles it, sign fans in with `fanId` only from an Android app whose
+  application id has no underscore. The other identification modes, and iOS, are not affected: a
+  bundle identifier cannot contain `_`.
+
 ## 0.5.2
 
 A game on screen now follows the fan when an `identify` fails, and a renewal of the previous fan

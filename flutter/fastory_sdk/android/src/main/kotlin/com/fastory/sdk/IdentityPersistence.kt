@@ -91,6 +91,23 @@ internal object FastoryIdentityPersistence {
         return FastoryResolvedIdentity(mode, fanId)
     }
 
+    /**
+     * The persisted identity stamped under this configuration, read without purging anything: for a
+     * caller that must not write, such as an activity declared before the stored fan is read back.
+     */
+    fun peek(config: FastoryConfig): FastoryResolvedIdentity? {
+        val raw = prefs?.getString(KEY_ENTRY, null) ?: return null
+        val entry = try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            return null
+        }
+        if (entry.optString("stamp") != stamp(config)) return null
+        val mode = FastoryIdentityMode.fromWireName(entry.optString("mode")) ?: return null
+        val fanId = entry.optString("fanId").ifBlank { null } ?: return null
+        return FastoryResolvedIdentity(mode, fanId)
+    }
+
     fun purge() {
         prefs?.edit()?.remove(KEY_ENTRY)?.apply()
     }

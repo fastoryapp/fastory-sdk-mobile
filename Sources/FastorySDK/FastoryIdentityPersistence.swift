@@ -105,6 +105,18 @@ enum FastoryIdentityPersistence {
         return FastoryResolvedIdentity(mode: mode, fanId: entry.fanId)
     }
 
+    /// The persisted identity when it was stamped under this configuration, read without purging
+    /// anything: the one read `trackActivity` may make on the caller's thread.
+    static func peek(config: FastoryConfig) -> FastoryResolvedIdentity? {
+        guard let data = store.data(forKey: storageKey),
+              let entry = try? JSONDecoder().decode(Entry.self, from: data),
+              entry.stamp == identityStamp(for: config),
+              let mode = FastoryIdentityMode(rawValue: entry.mode) else {
+            return nil
+        }
+        return FastoryResolvedIdentity(mode: mode, fanId: entry.fanId)
+    }
+
     static func purge() {
         store.removeObject(forKey: storageKey)
     }

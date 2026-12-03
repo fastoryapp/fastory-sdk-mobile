@@ -1,8 +1,8 @@
 group = "com.fastory.sdk.flutter"
-version = "0.5.2"
+version = "0.6.0"
 
 buildscript {
-    ext.kotlin_version = "1.9.22"
+    ext.kotlin_version = "2.0.0"
     repositories {
         google()
         mavenCentral()
@@ -20,8 +20,11 @@ rootProject.allprojects {
     }
 }
 
+// No Kotlin Gradle plugin on purpose: the host compiles these Kotlin sources, through AGP's built-in
+// Kotlin or the Kotlin plugin Flutter's Gradle plugin applies to a plugin that applies none (Flutter
+// 3.44 and later, hence the pubspec floor). Applying it here is deprecated by Flutter and refused by
+// AGP 9 once built-in Kotlin is on.
 apply plugin: "com.android.library"
-apply plugin: "kotlin-android"
 
 android {
     namespace = "com.fastory.sdk.flutter"
@@ -39,12 +42,14 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     sourceSets {
         main.java.srcDirs += "src/main/kotlin"
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
 }
 

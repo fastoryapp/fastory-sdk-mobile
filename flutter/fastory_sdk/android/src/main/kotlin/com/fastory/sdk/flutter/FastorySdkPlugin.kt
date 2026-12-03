@@ -3,6 +3,8 @@ package com.fastory.sdk.flutter
 import android.app.Activity
 import android.content.Context
 import com.fastory.sdk.Fastory
+import com.fastory.sdk.FastoryActivityException
+import com.fastory.sdk.FastoryActivityNotCredited
 import com.fastory.sdk.FastoryBridgeRequestType
 import com.fastory.sdk.FastoryBridgeResponder
 import com.fastory.sdk.FastoryConfig
@@ -59,6 +61,15 @@ class FastorySdkPlugin :
                 "type" to "identityRevoked",
                 "reason" to revocation.reason.wireName,
                 "code" to revocation.code,
+            ),
+        )
+        override fun onActivityNotCredited(notCredited: FastoryActivityNotCredited) = emit(
+            mapOf(
+                "type" to "activityNotCredited",
+                "activityType" to notCredited.activityType,
+                "metadata" to notCredited.metadata,
+                "reason" to notCredited.reason.wireName,
+                "code" to notCredited.code,
             ),
         )
         override fun onSurfaceLoadFailed(failure: FastoryLoadFailure) = emit(
@@ -120,6 +131,7 @@ class FastorySdkPlugin :
             "logout" -> Fastory.logout { result.success(null) }
             "setBridgeReply" -> setBridgeReply(call, result)
             "setHostTokenProvider" -> setHostTokenProvider(call, result)
+            "trackActivity" -> trackActivity(call, result)
             else -> result.notImplemented()
         }
     }
@@ -336,6 +348,38 @@ class FastorySdkPlugin :
         }
     }
 
+    /**
+     * Every refusal is the core's, in its order (SPEC § 14.1). A value the core cannot be handed as it
+     * is — a type that is not a string, metadata that is not a map keyed by strings — is replaced by
+     * one the core refuses at that same step, so a host driving the channel directly still hears
+     * `not_configured` and `fan_not_identified` before anything about its arguments.
+     */
+    private fun trackActivity(call: MethodCall, result: MethodChannel.Result) {
+        val arguments = call.arguments as? Map<*, *> ?: emptyMap<Any?, Any?>()
+        val type = arguments["type"] as? String ?: ""
+        val metadata = activityMetadata(arguments["metadata"])
+        try {
+            Fastory.trackActivity(type, metadata)
+            result.success(null)
+        } catch (error: FastoryActivityException) {
+            result.error(error.code, "trackActivity refused: ${error.code}", null)
+        } catch (error: IllegalStateException) {
+            result.error("not_configured", error.message, null)
+        }
+    }
+
+    /**
+     * Absent or null is the default empty map; anything that is not a map keyed by strings becomes one
+     * the core refuses at the metadata step, a non-finite number.
+     */
+    private fun activityMetadata(raw: Any?): Map<String, Any?> {
+        if (raw == null) return emptyMap()
+        val map = raw as? Map<*, *> ?: return REFUSED_METADATA
+        if (map.keys.any { it !is String }) return REFUSED_METADATA
+        @Suppress("UNCHECKED_CAST")
+        return map as Map<String, Any?>
+    }
+
     private fun emit(event: Map<String, Any?>) {
         eventSink?.success(event)
     }
@@ -344,6 +388,7 @@ class FastorySdkPlugin :
         /** How long the SDK waits for a host's `requestHostToken` answer before treating it as "no token". */
         const val HOST_TOKEN_REQUEST_TIMEOUT_MS = 15_000L
         const val INVALID_PAYLOAD = "invalid_bridge_reply_payload"
+        val REFUSED_METADATA: Map<String, Any?> = mapOf("" to Double.NaN)
         const val INVALID_PAYLOAD_MESSAGE =
             "the bridge reply payload must be a JSON-encodable map, or null to clear it"
     }

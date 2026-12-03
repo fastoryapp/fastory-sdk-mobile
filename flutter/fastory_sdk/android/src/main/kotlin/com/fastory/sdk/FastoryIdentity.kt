@@ -68,6 +68,9 @@ public class FastoryIdentifyException(
     public val detailsCode: String? = null,
 ) : Exception(message ?: code) {
 
+    /** The status the server answered the exchange with, when it answered one. */
+    internal var httpStatus: Int? = null
+
     internal companion object {
         const val MODE_UNAVAILABLE = "identify_mode_unavailable"
         const val INVALID_IDENTITY_MODE = "invalid_identity_mode"

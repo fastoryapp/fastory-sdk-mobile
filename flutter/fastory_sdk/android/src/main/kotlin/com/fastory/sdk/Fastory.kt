@@ -77,6 +77,9 @@ public interface FastoryEventsListener {
      * never retries on its own.
      */
     public fun onSurfaceLoadFailed(failure: FastoryLoadFailure) {}
+
+    /** An activity declared with [Fastory.trackActivity] left the queue without a star (SPEC § 14.4). */
+    public fun onActivityNotCredited(notCredited: FastoryActivityNotCredited) {}
 }
 
 /**
@@ -105,7 +108,11 @@ public object Fastory {
      */
     @Volatile
     public var identity: FastoryResolvedIdentity? = null
-        private set
+        private set(value) {
+            val previous = field
+            field = value
+            FastoryActivities.identityChanged(previous, value)
+        }
 
     /**
      * The embed session the last [identify] with [FastoryIdentity.HostToken] resolved, kept so the
@@ -154,6 +161,16 @@ public object Fastory {
 
     /** Schedules the bound on the launch wait. Seam for tests, like [renewalSchedule]. */
     internal var launchBoundSchedule: (Long, Runnable) -> Unit = DEFAULT_SCHEDULE
+
+    /**
+     * How long an erasure holds back the reload of the surface on screen. Past it, the erasure stops
+     * counting, so one that never completes cannot keep every later reload from happening; the
+     * transition's own reload still waits for it to complete.
+     */
+    private const val ERASURE_BOUND_MS = 10_000L
+
+    /** Schedules the bound on an erasure. Seam for tests, like [renewalSchedule]. */
+    internal var erasureBoundSchedule: (Long, Runnable) -> Unit = DEFAULT_SCHEDULE
 
     /**
      * Advanced by every `logout()`, `identify` and replacing `configure` (SPEC § 2.6.3): a renewal
@@ -340,6 +357,19 @@ public object Fastory {
      */
     private var pageGeneration = 0
 
+    /** The erasures [applyTransition] started and that have not completed yet. Main-thread-only. */
+    private var erasuresRunning = 0
+
+    /**
+     * A reload of the surface on screen decided while an erasure still ran, done once the last one
+     * ends: a page loaded inside an erasure's window would read the previous fan's cookies, or lose
+     * the new fan's to it (SPEC § 7). Main-thread-only.
+     */
+    private var reloadOwed = false
+
+    /** The reloads [reloadIfOwed] has done, so an erasure can tell whether one ran while it ran. */
+    private var identityReloads = 0
+
     internal var eraseWebsiteData: (List<String>, () -> Unit) -> Unit = FastoryWebsiteDataEraser::erase
 
     public fun configure(context: Context, config: FastoryConfig, listener: FastoryEventsListener? = null) {
@@ -391,6 +421,12 @@ public object Fastory {
             delegatedOrigin = null
             FastoryIdentityPersistence.purge()
             letGoOfRefreshToken(previous)
+            // The activities wait for their owner across a configure under the same key and
+            // environment, whatever it does to the identity; another key or environment erases them
+            // (SPEC § 14.2).
+            if (FastoryIdentityPersistence.stamp(previous!!) != FastoryIdentityPersistence.stamp(config)) {
+                FastoryActivities.erase()
+            }
         }
         // On the UI thread, all of it. discardWarmPages() calls WebView.destroy() and flushes the
         // preloader, which Android answers with `A WebView method was called on thread …` off the UI
@@ -419,6 +455,7 @@ public object Fastory {
             } else {
                 FastoryAppContext.application?.let { rehydratePersistedIdentity(it) }
             }
+            FastoryActivities.trigger()
         }
     }
 
@@ -721,6 +758,9 @@ public object Fastory {
                 return@onMainThread
             }
             val resolved = transition.resolved ?: return@onMainThread
+            // An anonymous identity is never the activities' owner, so they go, even when the SDK
+            // was already anonymous (SPEC § 14.2).
+            FastoryActivities.erase()
             startNewGeneration()
             applyTransition(transition, config) {
                 // Set before notifying, so a listener reading Fastory.identity sees the new fan.
@@ -767,7 +807,7 @@ public object Fastory {
             )
             return
         }
-        startNewGeneration()
+        val generation = startNewGeneration()
         val origin = sessionOrigin(config)
         WorkspaceResolver.whenResolved(config) { outcome ->
             when (outcome) {
@@ -775,6 +815,7 @@ public object Fastory {
                     failIdentifiedResolution(
                         FastoryIdentityExchangeClassifier.error(outcome.code),
                         config,
+                        generation,
                         callback,
                     )
                 is WorkspaceResolver.Outcome.Success ->
@@ -791,11 +832,17 @@ public object Fastory {
                                     FastoryIdentityMode.HOST_TOKEN,
                                     origin,
                                     config,
+                                    generation,
                                     callback,
                                 )
                             },
                             onFailure = { error ->
-                                failIdentifiedResolution(error as FastoryIdentifyException, config, callback)
+                                failIdentifiedResolution(
+                                    error as FastoryIdentifyException,
+                                    config,
+                                    generation,
+                                    callback,
+                                )
                             },
                         )
                     }
@@ -826,7 +873,7 @@ public object Fastory {
             )
             return
         }
-        startNewGeneration()
+        val generation = startNewGeneration()
         val origin = sessionOrigin(config)
         WorkspaceResolver.whenResolved(config) { outcome ->
             when (outcome) {
@@ -834,6 +881,7 @@ public object Fastory {
                     failIdentifiedResolution(
                         FastoryIdentityExchangeClassifier.error(outcome.code),
                         config,
+                        generation,
                         callback,
                     )
                 is WorkspaceResolver.Outcome.Success -> {
@@ -847,6 +895,7 @@ public object Fastory {
                                 detailsCode = "sdk_application_id_required",
                             ),
                             config,
+                            generation,
                             callback,
                         )
                         return@whenResolved
@@ -871,6 +920,7 @@ public object Fastory {
                                                     FastoryIdentityMode.FAN_ID,
                                                     origin,
                                                     config,
+                                                    generation,
                                                     callback,
                                                 )
                                             },
@@ -878,6 +928,7 @@ public object Fastory {
                                                 failIdentifiedResolution(
                                                     error as FastoryIdentifyException,
                                                     config,
+                                                    generation,
                                                     callback,
                                                 )
                                             },
@@ -895,6 +946,7 @@ public object Fastory {
                                             },
                                         ),
                                         config,
+                                        generation,
                                         callback,
                                     )
                                 },
@@ -911,20 +963,26 @@ public object Fastory {
         mode: FastoryIdentityMode,
         origin: String,
         config: FastoryConfig,
+        generation: Int,
         callback: ((Result<FastoryResolvedIdentity>) -> Unit)?,
     ) {
         val resolved = FastoryResolvedIdentity(mode, session.fanId)
+        if (isSuperseded(generation)) {
+            callback?.invoke(Result.success(resolved))
+            return
+        }
         val transition = FastoryIdentityRules.afterResolution(resolved, Fastory.identity)
+        FastoryActivities.identityResolved(resolved, config)
         // applyTransition revokes the previous fan's standing answer when the fan changed; the fresh
         // token is set right after, so a different fan is revoke-then-populate and the same fan is a
         // refresh.
         applyTransition(transition, config) {
             Fastory.identity = resolved
             adoptDelegatedSession(session, origin, config)
+            // A fresh session stands behind the answer whether or not the fan changed, so a live game
+            // re-reads it unconditionally (SPEC § 13.9.2).
+            FastorySessionPush.broadcast()
             if (transition.emitsIdentityResolved) {
-                // A different fan now stands behind the answer; a same-fan re-identify is idempotent
-                // and stays observable as nothing, this channel included (SPEC § 13.9.2).
-                FastorySessionPush.broadcast()
                 listener?.onIdentityResolved(resolved)
             }
             callback?.invoke(Result.success(resolved))
@@ -951,6 +1009,7 @@ public object Fastory {
         Fastory.identity?.let { FastoryIdentityPersistence.save(it, config) }
         keepRefreshToken(session, config)
         armDelegatedRenewal(session.token)
+        FastoryActivities.sessionBecameAvailable()
     }
 
     /**
@@ -999,11 +1058,24 @@ public object Fastory {
     private fun sessionOrigin(config: FastoryConfig): String =
         config.environment.storiesOrigin ?: config.baseUrl
 
+    /**
+     * Whether a later `identify`, `logout()` or replacing `configure` began after the call that
+     * started [generation]. The last call decides the identity (SPEC § 2.6.1), so the answer of an
+     * earlier one changes nothing — no identity, no session, no event — and its callback reports only
+     * its own outcome.
+     */
+    private fun isSuperseded(generation: Int): Boolean = generation != sessionGeneration.get()
+
     private fun failIdentifiedResolution(
         error: FastoryIdentifyException,
         config: FastoryConfig,
+        generation: Int,
         callback: ((Result<FastoryResolvedIdentity>) -> Unit)?,
     ) {
+        if (isSuperseded(generation)) {
+            callback?.invoke(Result.failure(error))
+            return
+        }
         val transition = FastoryIdentityRules.afterResolutionFailure(Fastory.identity)
         // Read before applyTransition revokes the answer: with no fan and no answer standing, a live
         // game read `unavailable` and still does, so it is not signalled (SPEC § 13.9.2).
@@ -1064,7 +1136,11 @@ public object Fastory {
         }
         val generation = sessionGeneration.get()
         if (renewalInFlight == generation) {
-            if (renewalFan != identity) renewalOwedToCurrentFan = true
+            if (renewalFan != identity) {
+                renewalOwedToCurrentFan = true
+                if (onDone == null) renewalOwedToLifecycle = true
+            }
+            if (onDone == null) renewalJoinedByLifecycle = true
             onDone?.let { renewalWaiters += it }
             return
         }
@@ -1088,8 +1164,21 @@ public object Fastory {
                         FastorySessionPush.broadcast()
                         armDelegatedRenewal(renewed)
                         finishRenewal()
+                        FastoryActivities.sessionBecameAvailable()
                     },
-                    onFailure = { renewThroughModeCredential(config, generation) },
+                    onFailure = { error ->
+                        // A refresh the activities asked for, answered `429` or `5xx`, is paced
+                        // there, before the mode's credential is tried (SPEC § 14.3).
+                        val status = (error as? FastoryIdentifyException)?.httpStatus
+                        val serverPaced = status == 429 || (status != null && status in 500..599)
+                        if (renewalAskedByActivities && serverPaced) {
+                            renewalPacedForActivities = true
+                            keepTheLifecyclesRetry()
+                            finishRenewal()
+                        } else {
+                            renewThroughModeCredential(config, generation)
+                        }
+                    },
                 )
             }
             return
@@ -1172,9 +1261,9 @@ public object Fastory {
             val answer = when (result) {
                 is FastoryRefreshGrantResult.Renewed -> RenewalAnswer.Renewed(result.session)
                 is FastoryRefreshGrantResult.Failed -> when (val outcome = result.outcome) {
-                    FastoryRefreshGrantOutcome.Transient -> RenewalAnswer.Transient
+                    FastoryRefreshGrantOutcome.Transient -> RenewalAnswer.Transient(result.httpStatus)
                     is FastoryRefreshGrantOutcome.Refused ->
-                        RenewalAnswer.Refused(FastoryIdentityRevocation(outcome.reason, outcome.code))
+                        RenewalAnswer.Refused(FastoryIdentityRevocation(outcome.reason, outcome.code), result.httpStatus)
                 }
             }
             finishReexchange(answer, FastoryIdentityMode.FAN_ID, origin, config, generation)
@@ -1223,14 +1312,25 @@ public object Fastory {
         }
     }
 
-    /** What a renewal through the mode's own credential came back with. */
+    /**
+     * What a renewal through the mode's own credential came back with, and the status the server
+     * answered it with when it answered.
+     */
     private sealed class RenewalAnswer {
+        open val httpStatus: Int? get() = null
+
+        /** A `429` or a `5xx`: the server asked for time rather than refusing anything. */
+        val serverPaced: Boolean get() = httpStatus.let { it == 429 || (it != null && it in 500..599) }
+
         class Renewed(val session: FastoryDelegatedSession) : RenewalAnswer()
 
-        class Refused(val revocation: FastoryIdentityRevocation) : RenewalAnswer()
+        class Refused(
+            val revocation: FastoryIdentityRevocation,
+            override val httpStatus: Int? = null,
+        ) : RenewalAnswer()
 
         /** No verdict was reached: nothing was refused. */
-        object Transient : RenewalAnswer()
+        class Transient(override val httpStatus: Int? = null) : RenewalAnswer()
 
         companion object {
             /** A re-exchange refused by the API is a refusal; anything else it failed on reached no verdict. */
@@ -1239,9 +1339,12 @@ public object Fastory {
                 onFailure = { error ->
                     val exception = error as? FastoryIdentifyException
                     if (exception?.code == FastoryIdentifyException.REJECTED) {
-                        Refused(FastoryIdentityRevocation(FastoryRevocationReason.REJECTED, exception.detailsCode))
+                        Refused(
+                            FastoryIdentityRevocation(FastoryRevocationReason.REJECTED, exception.detailsCode),
+                            exception.httpStatus,
+                        )
                     } else {
-                        Transient
+                        Transient(exception?.httpStatus)
                     }
                 },
             )
@@ -1263,11 +1366,26 @@ public object Fastory {
         generation: Int,
     ) {
         if (!renewalStillCurrent(generation)) return
+        // A renewal an attempt to send activities asked for, which the server answered with a `429`
+        // or a `5xx`, is paced like the same answer to that attempt's request: no one is signed out,
+        // and the activities wait (SPEC § 14.3). Their own timer asks again once the server's delay
+        // has run; a retry armed here would ask sooner, and read that answer as a refusal. Every
+        // other renewal keeps its own reading.
+        if (answer !is RenewalAnswer.Renewed && answer.serverPaced) {
+            // The activities waiting on this renewal hold their triggers, whoever asked for it.
+            renewalPacedForActivities = true
+            if (renewalAskedByActivities) {
+                keepTheLifecyclesRetry()
+                finishRenewal()
+                return
+            }
+        }
         when (answer) {
             is RenewalAnswer.Renewed -> {
                 val session = answer.session
                 val resolved = FastoryResolvedIdentity(mode, session.fanId)
                 val transition = FastoryIdentityRules.afterResolution(resolved, Fastory.identity)
+                FastoryActivities.identityResolved(resolved, config)
                 swapRefreshToken(null)
                 applyTransition(transition, config) {
                     Fastory.identity = resolved
@@ -1282,7 +1400,7 @@ public object Fastory {
                 }
             }
             is RenewalAnswer.Refused -> revokeDelegatedSession(answer.revocation, config) { finishRenewal() }
-            RenewalAnswer.Transient -> {
+            is RenewalAnswer.Transient -> {
                 // A failure that refused nothing keeps the identity and re-arms a bounded retry rather
                 // than signing a fan out over a lost connection — the timer that fired this renewal is
                 // spent, so without this the session would stay identified but never renew again.
@@ -1305,6 +1423,7 @@ public object Fastory {
     ) {
         val transition = FastoryIdentityRules.afterResolutionFailure(Fastory.identity)
         swapRefreshToken(null)
+        FastoryActivities.erase()
         applyTransition(transition, config) {
             Fastory.identity = null
             // The standing answer was revoked, so a live game must re-ask and get `unavailable`,
@@ -1321,6 +1440,7 @@ public object Fastory {
      * signed no one out (SPEC § 2.6.3).
      */
     private fun signOutWithoutToken(config: FastoryConfig) {
+        FastoryActivities.erase()
         applyTransition(FastoryIdentityRules.logout(Fastory.identity), config) {
             Fastory.identity = null
             FastorySessionPush.broadcast()
@@ -1339,7 +1459,52 @@ public object Fastory {
     private var renewalOwedToCurrentFan = false
     private val renewalWaiters = mutableListOf<() -> Unit>()
 
+    /** Whether an attempt to send activities asked for the renewal in flight, and whether the server paced it. */
+    private var renewalAskedByActivities = false
+    private var renewalPacedForActivities = false
+
+    /** Whether one of the lifecycle's own renewals joined the renewal in flight rather than starting one. */
+    private var renewalJoinedByLifecycle = false
+
+    /** Whether the renewal owed to the fan who took over was asked for by the activities, and by the lifecycle. */
+    private var renewalOwedToActivities = false
+    private var renewalOwedToLifecycle = false
+
+    /**
+     * A renewal the activities paced arms no retry of its own; when the lifecycle wanted one
+     * meanwhile and joined it, a retry is armed for the lifecycle, which then runs later under the
+     * lifecycle's own reading.
+     */
+    private fun keepTheLifecyclesRetry() {
+        if (renewalJoinedByLifecycle) armDelegatedRenewalRetry()
+    }
+
+    /**
+     * Renews the session for an attempt to send activities that found none, or met a `401` (SPEC
+     * § 14.3): the renewal § 2.6.3 describes, joined when one is already in flight. [onDone] learns
+     * whether the server paced it with a `429` or a `5xx`.
+     */
+    internal fun renewForActivities(onDone: (paced: Boolean) -> Unit) {
+        // A renewal already in flight was asked for by the lifecycle: joining it leaves its reading
+        // of the answer as it was.
+        if (renewalInFlight != sessionGeneration.get()) {
+            renewalAskedByActivities = true
+            renewalPacedForActivities = false
+        } else if (renewalFan != identity) {
+            // The activities asked for the fan now in force: the renewal owed to them is theirs.
+            renewalOwedToActivities = true
+        }
+        renewDelegatedSessionNow {
+            val paced = renewalPacedForActivities
+            renewalPacedForActivities = false
+            onDone(paced)
+        }
+        if (renewalInFlight == null) renewalAskedByActivities = false
+    }
+
     private fun beginRenewal(generation: Int, onDone: (() -> Unit)?) {
+        renewalPacedForActivities = false
+        renewalJoinedByLifecycle = false
         renewalInFlight = generation
         renewalFan = identity
         onDone?.let { renewalWaiters += it }
@@ -1349,7 +1514,12 @@ public object Fastory {
         renewalInFlight = null
         renewalFan = null
         renewalOwedToCurrentFan = false
+        renewalOwedToActivities = false
+        renewalOwedToLifecycle = false
+        renewalAskedByActivities = false
+        renewalJoinedByLifecycle = false
         endLaunchWait()
+        settleLaunchDecision()
         releaseRenewalWaiters()
     }
 
@@ -1358,6 +1528,12 @@ public object Fastory {
         renewalInFlight = null
         renewalFan = null
         renewalOwedToCurrentFan = false
+        renewalOwedToActivities = false
+        renewalOwedToLifecycle = false
+        renewalAskedByActivities = false
+        renewalPacedForActivities = false
+        renewalJoinedByLifecycle = false
+        settleLaunchDecision()
         releaseRenewalWaiters()
     }
 
@@ -1382,6 +1558,8 @@ public object Fastory {
      */
     private fun renewTheFanWhoTookOver() {
         val owed = renewalOwedToCurrentFan
+        val askedByActivities = renewalOwedToActivities
+        val lifecycleAsked = renewalOwedToLifecycle
         val waiters = renewalWaiters.toList()
         renewalWaiters.clear()
         finishRenewal()
@@ -1389,7 +1567,14 @@ public object Fastory {
             waiters.forEach { it() }
             return
         }
+        if (askedByActivities) {
+            renewalAskedByActivities = true
+            renewalPacedForActivities = false
+        }
         renewDelegatedSessionNow { waiters.forEach { it() } }
+        if (renewalInFlight == null) renewalAskedByActivities = false
+        // The lifecycle asked for that fan too: it joins the renewal owed to them.
+        if (lifecycleAsked) renewDelegatedSessionNow(null)
     }
 
     private fun releaseRenewalWaiters() {
@@ -1399,10 +1584,11 @@ public object Fastory {
     }
 
     /** Every `logout()`, `identify` and replacing `configure` starts a new generation (SPEC § 2.6.3). */
-    private fun startNewGeneration() {
-        sessionGeneration.incrementAndGet()
+    private fun startNewGeneration(): Int {
+        val generation = sessionGeneration.incrementAndGet()
         abandonRenewals()
         endLaunchWait()
+        return generation
     }
 
     // The launch wait (SPEC § 13.8.2)
@@ -1412,6 +1598,22 @@ public object Fastory {
 
     /** Whether a `FanId` fan's launch renewal is awaited. UI-thread-confined, like what follows. */
     private var launchWaitPending = false
+
+    /**
+     * Whether the launch has yet to decide if a restored `FanId` fan stays (SPEC § 14.2): its
+     * renewal is in flight, however long it takes — the launch wait's 3 s bound does not decide it.
+     * Written on the UI thread, read by an acceptance on the caller's.
+     */
+    @Volatile
+    private var launchRenewalInFlight = false
+
+    internal val launchDecisionPending: Boolean get() = launchRenewalInFlight
+
+    private fun settleLaunchDecision() {
+        if (!launchRenewalInFlight) return
+        launchRenewalInFlight = false
+        FastoryActivities.launchSettled()
+    }
     private var launchBoundArmed = false
     private var launchBoundSerial = 0
     private val launchHubWaiters = mutableListOf<() -> Unit>()
@@ -1470,7 +1672,9 @@ public object Fastory {
         val mode = identity?.mode
         if (mode == FastoryIdentityMode.FAN_ID && delegatedSessionToken == null) {
             boundLaunchWait()
+            launchRenewalInFlight = true
             renewDelegatedSessionNow(null)
+            if (renewalInFlight == null) settleLaunchDecision()
             return
         }
         endLaunchWait()
@@ -1583,6 +1787,58 @@ public object Fastory {
     }
 
     /**
+     * Declares one activity of the identified fan — an article read, a video watched, a presence at
+     * the stadium — which Fastory credits the fan for (SPEC § 14). Returns at once, from any thread:
+     * the activity waits on the device, at most 100 of them for at most 7 days, and is sent as soon
+     * as it can be, network or not. An activity that earns no star is reported through
+     * [FastoryEventsListener.onActivityNotCredited].
+     *
+     * [type] is free text, at most 255 UTF-16 code units, sent as given. [metadata] is a JSON
+     * object — strings, finite numbers, booleans, null, lists and maps of the same, with string
+     * keys — of at most 4,096 bytes once written as JSON.
+     *
+     * @throws IllegalStateException before [configure], as [openGames] does.
+     * @throws FastoryActivityException with `fan_not_identified`, `invalid_activity_type` or
+     * `invalid_activity_metadata`; nothing is queued then.
+     */
+    @Throws(FastoryActivityException::class)
+    public fun trackActivity(type: String, metadata: Map<String, Any?> = emptyMap()) {
+        val config = checkNotNull(config) { "Fastory.configure() must be called before trackActivity()" }
+        // Read before the fan: a sign-out or a change of fan between the two refuses the call.
+        val erasuresSeen = FastoryActivities.erasures()
+        val fan = when (val current = identity) {
+            null -> storedFanNotReadBackYet(config)
+            else -> current
+        }
+        val fanId = fan?.fanId?.takeIf { fan.mode != FastoryIdentityMode.ANONYMOUS }
+            ?: throw FastoryActivityException(FastoryActivityException.FAN_NOT_IDENTIFIED)
+        if (!FastoryActivityRules.isValidType(type)) {
+            throw FastoryActivityException(FastoryActivityException.INVALID_TYPE)
+        }
+        val canonical = FastoryActivityRules.canonicalMetadata(metadata)
+            ?: throw FastoryActivityException(FastoryActivityException.INVALID_METADATA)
+        val accepted = FastoryActivities.accept(
+            ActivityOwner(fan.mode, fanId, FastoryIdentityPersistence.stamp(config)),
+            type,
+            canonical,
+            erasuresSeen,
+            metadata,
+        )
+        if (!accepted) throw FastoryActivityException(FastoryActivityException.FAN_NOT_IDENTIFIED)
+    }
+
+    /**
+     * A fan stored by a previous launch, when the call comes before the SDK has read them back: the
+     * call reads them itself rather than refusing (SPEC § 14.1). A read, never a write — and none at
+     * all while the device has not been unlocked since it started.
+     */
+    private fun storedFanNotReadBackYet(config: FastoryConfig): FastoryResolvedIdentity? {
+        if (!FastoryActivities.protectedDataAvailable()) return null
+        FastoryAppContext.application?.let { FastoryIdentityPersistence.attach(it) }
+        return FastoryIdentityPersistence.peek(config)
+    }
+
+    /**
      * Signs the fan out of Fastory only — the host application's own session is never touched.
      * Idempotent, and waits on no network call: a `FanId` fan's refresh token is erased at once and its
      * family revoked in the background, best effort. A renewal answer that lands after this call is
@@ -1590,6 +1846,9 @@ public object Fastory {
      */
     public fun logout(callback: (() -> Unit)? = null) {
         onMainThread {
+            // Before the renewals are let go: one an attempt was waiting for must find nothing to
+            // send.
+            FastoryActivities.erase()
             sessionGeneration.incrementAndGet()
             abandonRenewals()
             val transition = FastoryIdentityRules.logout(Fastory.identity)
@@ -1637,10 +1896,31 @@ public object Fastory {
             // rendered page.
             discardWarmPages()
             pending++
+            // Counted once, by whichever ends it first, the erasure's completion or its bound; both
+            // run on the main thread. A [Runnable] posted by [erasureBoundSchedule] cannot be
+            // withdrawn, so a bound that comes after the completion finds nothing left to count.
+            var counted = true
+            fun stopCounting() {
+                if (!counted) return
+                counted = false
+                erasuresRunning--
+            }
+            var reloadsAtBound: Int? = null
+            erasuresRunning++
+            erasureBoundSchedule(ERASURE_BOUND_MS) {
+                reloadsAtBound = identityReloads
+                stopCounting()
+                reloadIfOwed()
+            }
             eraseWebsiteData(FastoryIdentityStorage.origins(config)) {
+                stopCounting()
                 // Again once the erasure is done: a page that started loading while it ran may
                 // have read the previous fan's cookies.
                 pageGeneration++
+                // A reload let through once the bound passed ran inside this erasure, which may
+                // have removed the session that page adopted. The transition has already landed,
+                // so `settle` sees no change of fan when the same one is still in force.
+                if (reloadsAtBound.let { it != null && it != identityReloads }) reloadOwed = true
                 settle()
             }
         }
@@ -1655,10 +1935,21 @@ public object Fastory {
      * whose page asks the bridge for the session again. Anonymous and not identified both carry no
      * `fanId`, so moving between them reloads nothing, and neither does the same fan identified
      * again or renewed. A game learns the change from the session-change signal.
+     *
+     * A reload decided while another erasure still runs waits for it, and the surface reloads once,
+     * when the last erasure ends.
      */
     private fun reloadPresentedHubIfTheFanChanged(fanBefore: String?) {
-        if (identity?.fanId == fanBefore) return
-        (presentedSurfaceRef?.get() as? FastoryHubActivity)?.reloadAfterIdentityChange()
+        if (identity?.fanId != fanBefore) reloadOwed = true
+        reloadIfOwed()
+    }
+
+    private fun reloadIfOwed() {
+        if (!reloadOwed || erasuresRunning > 0) return
+        reloadOwed = false
+        val surface = presentedSurfaceRef?.get() as? FastoryHubActivity ?: return
+        identityReloads++
+        surface.reloadAfterIdentityChange()
     }
 
     private fun onMainThread(block: () -> Unit) {
@@ -1806,6 +2097,9 @@ public object Fastory {
         delegatedOrigin = null
         identityGeneration = 0
         pageGeneration = 0
+        erasuresRunning = 0
+        reloadOwed = false
+        identityReloads = 0
         sessionGeneration.incrementAndGet()
         renewalGeneration++
         synchronized(refreshTokenLock) {
@@ -1817,7 +2111,13 @@ public object Fastory {
         renewalInFlight = null
         renewalFan = null
         renewalOwedToCurrentFan = false
+        renewalOwedToActivities = false
+        renewalOwedToLifecycle = false
         renewalWaiters.clear()
+        renewalAskedByActivities = false
+        renewalPacedForActivities = false
+        renewalJoinedByLifecycle = false
+        launchRenewalInFlight = false
         launchWaitPending = false
         launchWait = 0
         launchWaitOutcomes.clear()
@@ -1826,6 +2126,7 @@ public object Fastory {
         launchHubWaiters.clear()
         renewalSchedule = DEFAULT_SCHEDULE
         launchBoundSchedule = DEFAULT_SCHEDULE
+        erasureBoundSchedule = DEFAULT_SCHEDULE
         discardWarmPages()
         failedWarmWebViews.clear()
         // The registration below is made on one application context while the flag guarding it is
@@ -1841,6 +2142,7 @@ public object Fastory {
         WorkspaceResolver.performRequest = WorkspaceResolver.DEFAULT_PERFORM_REQUEST
         WorkspaceResolver.applicationId = null
         FastoryBridgeResponder.revokeAll()
+        FastoryActivities.resetForTesting()
     }
 
     internal fun notifyGameOpened(slug: String) {
@@ -1857,6 +2159,10 @@ public object Fastory {
 
     internal fun notifySurfaceLoadFailed(failure: FastoryLoadFailure) {
         listener?.onSurfaceLoadFailed(failure)
+    }
+
+    internal fun notifyActivityNotCredited(notCredited: FastoryActivityNotCredited) {
+        listener?.onActivityNotCredited(notCredited)
     }
 
     /**

@@ -150,6 +150,19 @@ final class FastoryDelegatedSessionClient {
         environment: FastoryEnvironment,
         completion: @escaping (Result<FastoryDelegatedSession, FastoryIdentifyError>) -> Void
     ) {
+        exchange(jwt: jwt, workspaceId: workspaceId, origin: origin, environment: environment) { result, _ in
+            completion(result)
+        }
+    }
+
+    /// The same exchange, handing back the HTTP status the answer carried, `nil` with none.
+    func exchange(
+        jwt: String,
+        workspaceId: String,
+        origin: String,
+        environment: FastoryEnvironment,
+        completion: @escaping (Result<FastoryDelegatedSession, FastoryIdentifyError>, Int?) -> Void
+    ) {
         var request = URLRequest(url: environment.embedTokenURL)
         request.httpMethod = "POST"
         request.timeoutInterval = FastoryWorkspaceResolver.exchangeTimeout
@@ -162,7 +175,8 @@ final class FastoryDelegatedSessionClient {
 
         performRequest(request) { data, response, error in
             let result = Self.session(from: data, response: response, error: error, keepsRefreshToken: false)
-            DispatchQueue.main.async { completion(result) }
+            let status = Self.status(of: response, error: error)
+            DispatchQueue.main.async { completion(result, status) }
         }
     }
 
@@ -211,6 +225,24 @@ final class FastoryDelegatedSessionClient {
         environment: FastoryEnvironment,
         completion: @escaping (FastoryRefreshGrantResult) -> Void
     ) {
+        refreshGrant(
+            refreshToken: refreshToken,
+            publishableKey: publishableKey,
+            applicationId: applicationId,
+            environment: environment
+        ) { result, _ in
+            completion(result)
+        }
+    }
+
+    /// The same grant, handing back the HTTP status the answer carried, `nil` with none.
+    func refreshGrant(
+        refreshToken: String,
+        publishableKey: String,
+        applicationId: String,
+        environment: FastoryEnvironment,
+        completion: @escaping (FastoryRefreshGrantResult, Int?) -> Void
+    ) {
         var request = URLRequest(url: environment.embedTokenURL)
         request.httpMethod = "POST"
         request.timeoutInterval = FastoryWorkspaceResolver.exchangeTimeout
@@ -224,7 +256,8 @@ final class FastoryDelegatedSessionClient {
 
         performRequest(request) { data, response, error in
             let result = Self.grantResult(from: data, response: response, error: error)
-            DispatchQueue.main.async { completion(result) }
+            let status = Self.status(of: response, error: error)
+            DispatchQueue.main.async { completion(result, status) }
         }
     }
 
@@ -257,6 +290,18 @@ final class FastoryDelegatedSessionClient {
         environment: FastoryEnvironment,
         completion: @escaping (Result<String, FastoryIdentifyError>) -> Void
     ) {
+        refresh(sessionToken: sessionToken, origin: origin, environment: environment) { result, _ in
+            completion(result)
+        }
+    }
+
+    /// The same refresh, handing back the HTTP status the answer carried, `nil` with none.
+    func refresh(
+        sessionToken: String,
+        origin: String,
+        environment: FastoryEnvironment,
+        completion: @escaping (Result<String, FastoryIdentifyError>, Int?) -> Void
+    ) {
         var request = URLRequest(url: environment.embedRefreshURL)
         request.httpMethod = "POST"
         request.timeoutInterval = FastoryWorkspaceResolver.exchangeTimeout
@@ -266,7 +311,8 @@ final class FastoryDelegatedSessionClient {
 
         performRequest(request) { data, response, error in
             let result = Self.refreshed(from: data, response: response, error: error)
-            DispatchQueue.main.async { completion(result) }
+            let status = Self.status(of: response, error: error)
+            DispatchQueue.main.async { completion(result, status) }
         }
     }
 
@@ -432,6 +478,10 @@ final class FastoryDelegatedSessionClient {
             return noAnswer
         }
         return .renewed(FastoryDelegatedSession(token: token, fanId: fanId, refreshToken: refreshToken))
+    }
+
+    private static func status(of response: URLResponse?, error: Error?) -> Int? {
+        error == nil ? (response as? HTTPURLResponse)?.statusCode : nil
     }
 
     private static func refreshToken(from payload: [String: Any]) -> String? {

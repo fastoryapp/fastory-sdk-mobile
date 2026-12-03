@@ -374,6 +374,70 @@ class FastoryIdentityRevoked extends FastoryEvent {
   String toString() => 'FastoryIdentityRevoked(reason: ${reason.name}, code: $code)';
 }
 
+/// Why an activity declared with [Fastory.trackActivity] left the device without a star
+/// (`SPEC.md` § 14.4). A closed list, and each reason is final for its activity: the same
+/// declaration made again is a new activity, judged on its own.
+enum FastoryActivityNotCreditedReason {
+  /// The server recorded it with 0 stars: the fan reached today's cap for this type.
+  typeCapReached('type_cap_reached'),
+
+  /// The server recorded it with 0 stars: the fan reached today's cap on activities sent by the
+  /// SDK, all types together.
+  sdkCapReached('sdk_cap_reached'),
+
+  /// The server recorded it with 0 stars: the workspace has no season in progress to credit.
+  noCurrentSeason('no_current_season'),
+
+  /// The server refused it for good. [FastoryActivityNotCredited.code] carries the API's code when
+  /// the refusal named one.
+  rejected('rejected'),
+
+  /// Never sent: it was the oldest activity of a full queue, not being sent, when another was
+  /// declared.
+  queueFull('queue_full'),
+
+  /// Never sent: it waited more than 7 days on the device.
+  expired('expired');
+
+  const FastoryActivityNotCreditedReason(this.wireValue);
+
+  /// The reason's name on the event channel, which is the contract — never the Dart case name.
+  final String wireValue;
+}
+
+/// An activity declared with [Fastory.trackActivity] that left the device without earning a star
+/// (`SPEC.md` § 14.4).
+///
+/// Emitted at most once per activity, once its removal is stored. Never for an activity credited
+/// or still waiting to be sent, never for the activities a logout or a change of fan erases, and
+/// never for a network error, which keeps the activity on the device to be sent again.
+class FastoryActivityNotCredited extends FastoryEvent {
+  const FastoryActivityNotCredited(
+    this.activityType,
+    this.metadata,
+    this.reason,
+    this.code,
+  );
+
+  /// The `type` passed to [Fastory.trackActivity].
+  final String activityType;
+
+  /// The `metadata` passed to [Fastory.trackActivity]. When the activity was stored on the device
+  /// before being sent, it comes back from JSON: key order and number types may differ from what
+  /// you passed.
+  final Map<String, Object?> metadata;
+
+  final FastoryActivityNotCreditedReason reason;
+
+  /// The API's machine-readable code, present only for
+  /// [FastoryActivityNotCreditedReason.rejected] and only when the refusal named one.
+  final String? code;
+
+  @override
+  String toString() => 'FastoryActivityNotCredited(activityType: $activityType, '
+      'metadata: $metadata, reason: ${reason.wireValue}, code: $code)';
+}
+
 /// The identity a host asks the SDK to resolve. See `SPEC.md` § 2.6.
 ///
 /// [FastoryFanId] carries no argument on purpose — it is a Fastory *login* through
@@ -531,6 +595,114 @@ abstract final class Fastory {
   /// asked to revoke that token, best effort — `logout()` never waits for it.
   static Future<void> logout() => _methodChannel.invokeMethod<void>('logout');
 
+  /// Declares one activity of the identified fan — an article read, a video watched, a presence
+  /// at the stadium — for Fastory to credit (`SPEC.md` § 14).
+  ///
+  /// Completes at once, network or not: the SDK keeps the activity on the device for that fan and
+  /// sends it as soon as it can, without watching the network or asking for any permission. A
+  /// declaration that earns no star is reported later by a [FastoryActivityNotCredited] event.
+  ///
+  /// [type] is yours to choose, such as `article_read`, and is sent exactly as given: not blank, at
+  /// most 255 UTF-16 code units, with no U+0000 and no unpaired surrogate. [metadata] is an
+  /// optional JSON object — string keys at every level; strings, finite numbers, booleans, null,
+  /// lists and maps as values — of at most 4,096 bytes as compact JSON text.
+  ///
+  /// Rejects with a [PlatformException], and keeps nothing, when the call is refused:
+  /// `not_configured` before [configure], `fan_not_identified` while no fan is identified, then
+  /// `invalid_activity_type` or `invalid_activity_metadata`. A string holding an unpaired
+  /// surrogate, or metadata the platform channel cannot carry such as a [DateTime], is refused
+  /// before it reaches the platform, so those two refusals can come before the others. On iOS, so
+  /// is a type, a metadata key or a metadata string that starts with U+FEFF: the platform channel
+  /// drops that leading character there, and the activity would be sent without it.
+  static Future<void> trackActivity(
+    String type, {
+    Map<String, Object?> metadata = const <String, Object?>{},
+  }) async {
+    if (_rewrittenByTheChannel(type)) {
+      throw PlatformException(
+        code: 'invalid_activity_type',
+        message: 'the activity type holds a character the platform channel would not carry',
+      );
+    }
+    if (!_channelCarries(metadata) || _rewrittenByTheChannel(metadata)) {
+      throw PlatformException(
+        code: 'invalid_activity_metadata',
+        message: 'the activity metadata holds a value the platform channel cannot carry',
+      );
+    }
+    try {
+      await _methodChannel.invokeMethod<void>('trackActivity', <String, Object?>{
+        'type': type,
+        'metadata': metadata,
+      });
+    } on StackOverflowError {
+      // The send encodes from a few frames deeper than the check did: a nesting at the very edge
+      // can pass the one and exhaust the stack in the other.
+      throw PlatformException(
+        code: 'invalid_activity_metadata',
+        message: 'the activity metadata is nested too deep for the platform channel',
+      );
+    }
+  }
+
+  /// The standard codec throws on a value it has no encoding for — a [DateTime], a [Set], any
+  /// object of the host's — rather than letting it reach the platform side. It has no guard against
+  /// a map or a list that contains itself, nor against a nesting deep enough to exhaust the stack:
+  /// both overflow the stack, and both are metadata no platform accepts either.
+  static bool _channelCarries(Object? value) {
+    try {
+      const StandardMessageCodec().encodeMessage(value);
+      return true;
+    } on ArgumentError {
+      return false;
+    } on StackOverflowError {
+      return false;
+    }
+  }
+
+  /// The codec writes strings as UTF-8, which replaces an unpaired surrogate with U+FFFD, and the iOS
+  /// side reads that UTF-8 dropping a leading U+FEFF: either way the platform side would judge, and
+  /// send, another string than the one passed.
+  ///
+  /// Searched with a list of its own rather than by recursion: the codec has already accepted the
+  /// value, and a search taking more stack per level than its encoding would overflow where it did
+  /// not.
+  static bool _rewrittenByTheChannel(Object? value) {
+    final List<Object?> pending = <Object?>[value];
+    while (pending.isNotEmpty) {
+      switch (pending.removeLast()) {
+        case final String text:
+          if (_holdsUnpairedSurrogate(text) ||
+              (defaultTargetPlatform == TargetPlatform.iOS && text.startsWith('\uFEFF'))) {
+            return true;
+          }
+        case final Map<Object?, Object?> map:
+          for (final MapEntry<Object?, Object?> entry in map.entries) {
+            pending
+              ..add(entry.key)
+              ..add(entry.value);
+          }
+        case final List<Object?> list:
+          pending.addAll(list);
+      }
+    }
+    return false;
+  }
+
+  static bool _holdsUnpairedSurrogate(String text) {
+    for (int i = 0; i < text.length; i++) {
+      final int unit = text.codeUnitAt(i);
+      if (unit < 0xD800 || unit > 0xDFFF) continue;
+      final bool pairsWithNext = unit <= 0xDBFF &&
+          i + 1 < text.length &&
+          text.codeUnitAt(i + 1) >= 0xDC00 &&
+          text.codeUnitAt(i + 1) <= 0xDFFF;
+      if (!pairsWithNext) return true;
+      i++;
+    }
+    return false;
+  }
+
   static FastoryHostTokenProvider? _hostTokenProvider;
   static bool _requestHandlerInstalled = false;
 
@@ -604,6 +776,7 @@ abstract final class Fastory {
       'identityResolved' => _decodeIdentityResolved(raw),
       'identityRevoked' => _decodeIdentityRevoked(raw),
       'surfaceLoadFailed' => _decodeSurfaceLoadFailed(raw),
+      'activityNotCredited' => _decodeActivityNotCredited(raw),
       // 'identityRehydrated' and every other type fall here and are dropped: a restoration is not a
       // resolution, so it must never surface as one, and the host reads the rehydrated fan natively.
       _ => null,
@@ -617,6 +790,25 @@ abstract final class Fastory {
     for (final FastoryRevocationReason reason in FastoryRevocationReason.values) {
       if (reason.name == rawReason) {
         return FastoryIdentityRevoked(reason, raw['code'] as String?);
+      }
+    }
+    return null;
+  }
+
+  /// An unknown `reason` drops the event, as for [FastoryIdentityRevoked]: a host branches on
+  /// [FastoryActivityNotCredited.reason], and the list is closed.
+  static FastoryEvent? _decodeActivityNotCredited(Map<Object?, Object?> raw) {
+    final Object? activityType = raw['activityType'];
+    if (activityType is! String) return null;
+    for (final FastoryActivityNotCreditedReason reason
+        in FastoryActivityNotCreditedReason.values) {
+      if (reason.wireValue == raw['reason']) {
+        return FastoryActivityNotCredited(
+          activityType,
+          _plainMap(raw['metadata']),
+          reason,
+          raw['code'] as String?,
+        );
       }
     }
     return null;

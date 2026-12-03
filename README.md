@@ -1,7 +1,7 @@
 # Fastory Mobile SDK — Integration Guide
 
 Audience: host app engineering teams integrating the SDK.
-Scope: Fastory Mobile SDK v0.5.2 (ultra-light, WebView-based).
+Scope: Fastory Mobile SDK v0.6.0 (ultra-light, WebView-based).
 
 Three ways to consume it, same behavior and same version:
 
@@ -55,7 +55,10 @@ The SDK opens the Fastory games hub of your Fanzone inside your app, in five ste
 
 - iOS 15.0+ (deployment target)
 - Android minSdk 24
-- Flutter >= 3.10.0 (Dart >= 3.0) — Flutter channel only
+- Flutter >= 3.44.0 (Dart >= 3.12) — Flutter channel only. The plugin applies no Kotlin Gradle plugin
+  of its own: your Android build compiles its Kotlin, through Flutter's Gradle plugin from 3.44, or
+  through AGP's built-in Kotlin once you turn `android.builtInKotlin` on. Nothing to add to your
+  Gradle files.
 - Android Gradle Plugin 8.2+, Kotlin 1.9+, a JDK 17 toolchain and `compileSdk` 34+ — native Android
   channel only; the versions the library is built and tested with, and the `compileSdk` its AndroidX
   dependencies require of the app that consumes them
@@ -70,9 +73,9 @@ Add the SDK as a git dependency in your `pubspec.yaml`, pinned to a release tag:
 dependencies:
   fastory_sdk:
     git:
-      url: https://github.com/KrashStudio/fastory-sdk-mobile
+      url: https://github.com/fastoryapp/fastory-sdk-mobile
       path: flutter/fastory_sdk
-      ref: sdk-v0.5.2
+      ref: sdk-v0.6.0
 ```
 
 Then:
@@ -81,13 +84,25 @@ Then:
 flutter pub get
 ```
 
+On iOS, Flutter resolves the plugin through whichever dependency manager your app uses, and there is
+nothing to add for either:
+
+- **Swift Package Manager**, Flutter's default since 3.44: the plugin is a Swift package and needs no
+  CocoaPods — nor does your app, unless another of its plugins does. If your app resolved the plugin
+  through CocoaPods before, Flutter
+  switches it over at the next build; once no plugin of your app needs CocoaPods any more, it prints
+  the steps to remove CocoaPods from the project — optional, and only worth it if no other part of
+  your app needs it.
+- **CocoaPods**, when Swift Package Manager is disabled: the plugin's podspec resolves as before,
+  with the platform pinned in your `Podfile` — `platform :ios, '15.0'`.
+
 ### Native iOS (Swift Package Manager)
 
-In Xcode: *File > Add Package Dependencies…*, enter `https://github.com/KrashStudio/fastory-sdk-mobile`, and pick **Up to Next Minor Version**. Or declare it in your own `Package.swift`:
+In Xcode: *File > Add Package Dependencies…*, enter `https://github.com/fastoryapp/fastory-sdk-mobile`, and pick **Up to Next Minor Version**. Or declare it in your own `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/KrashStudio/fastory-sdk-mobile.git", .upToNextMinor(from: "0.5.2"))
+    .package(url: "https://github.com/fastoryapp/fastory-sdk-mobile.git", .upToNextMinor(from: "0.6.0"))
 ]
 ```
 
@@ -103,7 +118,7 @@ Add the library to your app module's `build.gradle.kts`, pinned to an exact vers
 
 ```kotlin
 dependencies {
-    implementation("io.fastory:fastory-sdk:0.5.2")
+    implementation("io.fastory:fastory-sdk:0.6.0")
 }
 ```
 
@@ -266,7 +281,7 @@ Public methods:
 
 | Method | Description |
 |---|---|
-| `Fastory.configure(FastoryConfig)` | Sets the configuration. Call once before anything else — except `setHostTokenProvider`, which an app using `FastoryHostToken` registers first. |
+| `Fastory.configure(FastoryConfig)` | Sets the configuration. Call once before anything else — except `setHostTokenProvider`, which an app using `FastoryHostToken` registers first, and listening to `Fastory.events`, which an app using `trackActivity` does first (see *Activities*). |
 | `Fastory.openGames()` | Presents the full-screen hub view. Idempotent: a call while the hub is up does nothing. |
 | `Fastory.openMembership({String? sequenceId})` | Presents the full-screen membership panel (since 0.5.0). Needs a publishable key. One surface at a time: a call while the hub or the panel is up does nothing. `sequenceId` opens the panel on one of the club's sequences; call it with no argument for the default screen — see *Opening the panel on a sequence*. |
 | `Fastory.close()` | Programmatically dismisses whichever surface is presented (and any open game sheet). |
@@ -437,6 +452,15 @@ final FastoryResolvedIdentity fan =
 
 await Fastory.logout();
 ```
+
+**The last call decides.** When an `identify` is still waiting for its answer and you call
+`identify` again, `logout()`, or `configure` with another configuration, the earlier answer changes
+nothing when it arrives: the SDK keeps the identity your later call decided, and emits no event for
+it. An `identify` refused before it starts — no configuration, a blank token, a mode your
+configuration does not offer — supersedes nothing. The earlier call's completion still reports that earlier call's own outcome — a fan or an error — so do not read
+the identity in force from it: read `Fastory.identity` on iOS and Android once your latest call has
+completed, or follow the completion and events of your latest call. A fan you identify again right
+after `logout()` is announced with `identityResolved`, as any fan identified after a sign-out.
 
 ### Setting up `fanId` (one step per platform)
 
@@ -620,7 +644,7 @@ on they stay signed in across launches. A `hostToken` fan is unaffected.
 | What happens | On the device | On our servers | Event |
 |---|---|---|---|
 | You call `logout()` | Everything the SDK holds for the fan is erased at once, the refresh token included | The session is revoked, best effort: `logout()` never waits for it and never fails. Offline, the token it could not revoke is already gone from the device, and expires on its own | None — you asked |
-| You identify a different fan, the same fan again with `FastoryFanId()` or `FastoryHostToken(jwt)`, or `FastoryAnonymous()` | The previous token is replaced or erased | The previous session is revoked, best effort | `identityResolved`, as for any resolution |
+| You identify a different fan, the same fan again with `FastoryFanId()` or `FastoryHostToken(jwt)`, or `FastoryAnonymous()` | The previous token is replaced or erased | The previous session is revoked, best effort | `identityResolved` for a different fan, for `FastoryAnonymous()`, and for the same fan through `FastoryHostToken(jwt)`, which changes the identity's mode; none for the same fan through `FastoryFanId()` again, who is already the fan identified |
 | The fan's sign-in ages out — 90 days without opening your app, or a year since the login | Erased; the fan is anonymous | — | `FastoryIdentityRevoked`, `expired`. A month or more past that lifetime our servers may no longer know the token, and the reason is then `rejected`, with `refresh_token_invalid` |
 | A renewal is refused — your publishable key revoked or deleted, your application identifier removed from it, or the same token presented twice, which our servers treat as a copy and end for every holder | Erased; the fan is anonymous | The session has already ended | `FastoryIdentityRevoked`, `rejected`, with the API's `code` when it named one — for instance `refresh_token_reused`, `refresh_token_invalid` or `sdk_key_revoked` |
 | The app is reinstalled, or restored onto another device — on Android, restored from any backup | Nothing usable is found: a token left without its identity beside it is erased | Revoked, best effort | None: the fan is anonymous and signs in again |
@@ -633,6 +657,168 @@ again. The SDK never signs the fan out for a failure that reached no verdict.
 
 A fan can be signed in on several devices. Signing in on one does not sign the others out, and
 neither does `logout()` on one.
+
+## Activities (since 0.6.0)
+
+Your app can declare what its fan did — an article read, a video watched, a presence at the
+stadium — and the SDK carries it to Fastory, which credits the fan for it. The network is optional:
+an activity declared offline waits on the device and is sent once the network is back, with no
+connectivity watching and no new permission. The rules are in the spec, § 14.
+
+### Native iOS
+
+```swift
+do {
+    try Fastory.trackActivity("article_read", metadata: ["articleId": "a-123"])
+} catch let error as FastoryActivityError {
+    log("activity refused: \(error.code)")
+}
+```
+
+`trackActivity(_:metadata:)` returns at once, from any thread. It throws a `FastoryActivityError`,
+and nothing is queued, in this order:
+
+| Case | `code` | When |
+|---|---|---|
+| `.notConfigured` | `not_configured` | `configure` was never called |
+| `.fanNotIdentified` | `fan_not_identified` | No identified fan: never identified, signed out, revoked, or anonymous. A fan restored at launch counts as identified |
+| `.invalidType` | `invalid_activity_type` | The type is blank, longer than 255 UTF-16 code units, or holds U+0000 |
+| `.invalidMetadata` | `invalid_activity_metadata` | The metadata holds a value JSON cannot carry (a non-finite number, a `Date`, any other object), U+0000 or an unpaired surrogate in a key or a string, a dictionary keyed by anything but strings, a key `__proto__` or a key `constructor` holding a key `prototype`, or is longer than 4,096 bytes written as compact JSON |
+
+The type is free text, sent as given. The metadata is a JSON object: `String` keys; strings,
+numbers, booleans, `NSNull`, arrays and dictionaries of the same.
+
+**The queue.** The SDK keeps at most 100 activities, each at most 7 days, for the fan who declared
+them, in a file of its own that survives the app, stays out of device backups and is readable once
+the device has been unlocked after a restart. It sends them oldest first, with that fan's session:
+after each call, when the app becomes active, when the fan's session returns, and on a timer while
+an attempt could not send — 30 seconds, doubled after each failure up to 15 minutes, ±20 %, and
+only while the app is in the foreground. A busy server (429 or 5xx) sets the pace: nothing is sent
+before the timer's delay has run. Each activity carries an identifier the SDK generates and sends
+unchanged on every attempt, so an activity sent twice is credited once.
+
+**What erases it.** `logout()`, an `identify` that resolves another fan (or the same fan through
+another mode, or `anonymous`), `identityRevoked`, and a `configure` with another publishable key or
+environment erase every queued activity, with no event. An `identify` that fails once past its
+checks keeps them for the same fan: they wait until that fan is identified again. Identifying a fan
+restored at launch again is not needed; doing it offline at the stadium makes the SDK anonymous
+until it succeeds, and the calls made meanwhile are refused.
+
+**Not credited.** `fastoryActivityNotCredited(_:)` on your `FastoryEventsDelegate` — defaulted to
+a no-op — tells you, once per activity, of each one that left the queue without a star:
+
+| `reason` | Meaning |
+|---|---|
+| `.typeCapReached` | The fan reached today's cap for this type |
+| `.sdkCapReached` | The fan reached today's cap on activities sent by the SDK |
+| `.noCurrentSeason` | The workspace has no season in progress |
+| `.rejected` | The server refused it for good; `code` carries the server's code when it named one |
+| `.queueFull` | It was the oldest of a full queue when another was accepted |
+| `.expired` | It waited more than 7 days |
+
+`activityType` and `metadata` are the activity's, after a round trip through JSON. A network error
+is never reported: the activity stays and is tried again. A credited activity is not reported
+either.
+
+### Native Android
+
+```kotlin
+try {
+    Fastory.trackActivity("article_read", mapOf("articleId" to "a-123"))
+} catch (e: FastoryActivityException) {
+    // e.code: fan_not_identified, invalid_activity_type or invalid_activity_metadata
+}
+```
+
+- **It returns at once, from any thread.** It waits for no network: the activity is kept on the
+  device and sent as soon as it can be — right away when your fan's session and the network allow,
+  when your app comes back to the foreground, and on a timer that backs off from 30 seconds to 15
+  minutes while it cannot. Nothing is sent while your app is in the background, and the SDK neither
+  watches connectivity nor declares a new permission.
+- **For the identified fan.** A `hostToken` or `fanId` fan, one restored at launch included, before
+  their session is back. With no identified fan the call throws `FastoryActivityException` with
+  `fan_not_identified`; before `configure` it throws the same `IllegalStateException` as
+  `openGames`.
+- **What a call carries.** `type` is free text of your choosing — not blank, at most 255 UTF-16 code
+  units, without U+0000 or an unpaired surrogate — and is sent as given. `metadata` is a map with
+  string keys whose values are strings, finite numbers, booleans, `null`, and lists and maps of the
+  same, at most 4,096 bytes once written as JSON. No string, key or value, may hold U+0000 or an
+  unpaired surrogate, and no level may hold a `__proto__` key, or a `constructor` key whose value has
+  a `prototype` key. Anything else throws `invalid_activity_type` or `invalid_activity_metadata`, and
+  nothing is kept.
+- **The queue.** At most 100 activities, each kept at most 7 days: accepting a 101st drops the
+  oldest, and an activity older than 7 days is dropped before it is sent. The queue survives your app
+  being killed and stays out of device backups. It belongs to the fan who declared it: `logout()`,
+  identifying another fan or the same fan through the other mode,
+  `identify(FastoryIdentity.Anonymous)`, an `onIdentityRevoked`, and a `configure` with another key
+  or environment erase it, and nothing of it is sent afterwards. An `identify` that fails, offline for
+  instance, keeps it for that fan, to be sent once they are identified again; in between, new calls
+  throw `fan_not_identified`. A fan restored at launch is already identified: you need not identify
+  them again at every launch, and doing so offline makes that `identify` fail. A `hostToken` fan
+  restored without a session gets it back only through your `setHostTokenProvider`: a provider that
+  cannot answer offline signs the fan out, which erases the queue.
+- **Credited once.** Each activity carries an identifier the SDK generates and sends unchanged on
+  every attempt, so an activity sent again after a lost answer is credited only once.
+- **`onActivityNotCredited`.** What an activity earns is decided by Fastory — 1 star, and at most 10
+  activities of one type and 10 activities sent by the SDK per fan and UTC day. Your
+  `FastoryEventsListener` hears of each activity that earned no star, exactly once and on the main
+  thread: `FastoryActivityNotCredited` carries its `activityType`, its `metadata`, a `reason` —
+  `TYPE_CAP_REACHED`, `SDK_CAP_REACHED`, `NO_CURRENT_SEASON`, `REJECTED` with the server's `code`
+  when it named one, `QUEUE_FULL` or `EXPIRED` — and `code`. A credited activity, one still waiting,
+  and the ones an erasure removes report nothing; a network error never does.
+
+### Flutter
+
+```dart
+try {
+  await Fastory.trackActivity('article_read', metadata: {'articleId': 'a-123'});
+} on PlatformException catch (error) {
+  // not_configured, fan_not_identified, invalid_activity_type, invalid_activity_metadata
+}
+
+Fastory.events.listen((FastoryEvent event) {
+  if (event case FastoryActivityNotCredited(:final activityType, :final reason, :final code)) {
+    print('$activityType earned no star: ${reason.wireValue} ${code ?? ''}');
+  }
+});
+```
+
+A refusal is a `PlatformException` carrying its code, the first that holds of `not_configured`,
+`fan_not_identified`, `invalid_activity_type` and `invalid_activity_metadata` — except that a string
+holding an unpaired surrogate, or metadata the platform channel cannot carry such as a `DateTime`, is
+refused in Dart before the call reaches the platform, ahead of the other codes. **A leading U+FEFF
+(zero-width no-break space) does not cross the platform channel intact:** on iOS a type, a metadata
+key or a metadata string starting with it is refused the same way, before the platform, rather than
+sent without it, while Android accepts it; on both, an `activityType` or a metadata string of
+`FastoryActivityNotCredited` that started with it reaches your app without it.
+
+- **It completes at once**, network or not, and the queue is the native one of each platform: the
+  same 100 activities for 7 days, sent oldest first with the fan's session while the app is in the
+  foreground — after each call, when the app comes back, when the session returns, and on a timer
+  from 30 seconds to 15 minutes — with no connectivity watching and no new permission. It survives
+  the app being killed, and an activity sent twice is credited once.
+- **For the identified fan** (`FastoryHostToken` or `FastoryFanId`, one restored at launch
+  included). `logout()`, an `identify` resolving another fan or `FastoryAnonymous`, a
+  `FastoryIdentityRevoked` and a `configure` with another key or environment erase the queue without
+  reporting it; an `identify` that fails keeps it for that fan.
+- **What a call carries.** `type` is free text, sent as given: not blank, at most 255 UTF-16 code
+  units, without U+0000 or an unpaired surrogate. `metadata` is a JSON object of at most 4,096 bytes
+  written as compact JSON: string keys; strings, finite numbers, booleans, `null`, lists and maps
+  as values; no `__proto__` key, nor a `constructor` key holding `prototype`. A typed list such as
+  `Uint8List` is refused: pass a plain `List`.
+- **Listen to `Fastory.events` before calling `configure`.** An activity that waited too long is
+  reported as early as the SDK reads its queue back, which `configure` starts, and an event emitted
+  while nothing listens is not sent again.
+- **`FastoryActivityNotCredited`** reports each activity that earned no star, once: Fastory credits
+  1 star per activity, and at most 10 activities of one type and 10 sent by the SDK per fan and UTC day.
+  Its `reason` is a `FastoryActivityNotCreditedReason` — `typeCapReached`, `sdkCapReached`,
+  `noCurrentSeason`, `rejected` (with the server's `code` when it named one), `queueFull` or
+  `expired` — and `reason.wireValue` its name on the channel, such as `type_cap_reached`. A credited
+  activity, one still waiting, an erased one and a network error report nothing. `metadata` comes
+  back after a round trip through JSON: key order and number types may differ from what you passed.
+
+`FastoryEvent` is `sealed`, so an exhaustive `switch` with no `default:` stops compiling until it
+handles the new event.
 
 ## Events
 
@@ -650,6 +836,7 @@ The SDK exposes a broadcast stream of lifecycle events:
 | `bridgeMessage` | `{type, payload}` | A Fastory web surface posted a message through the bridge (see below) |
 | `identityResolved` | `{mode, fanId}` | `identify` resolved an identity — once per resolution, before any hub or game opening carrying it. `fanId` is null when anonymous |
 | `surfaceLoadFailed` | `{surface, reason, code, statusCode}` | A hub, a game or (since 0.5.0) the membership panel did not load (see below) |
+| `activityNotCredited` | `{activityType, metadata, reason, code}` | An activity declared with `trackActivity` left the queue without a star, once per activity — on iOS `fastoryActivityNotCredited(_:)`, on Android `onActivityNotCredited`, on Flutter `FastoryActivityNotCredited` (since 0.6.0, see *Activities*) |
 | `identityRevoked` | `{reason, code}` | The SDK dropped an identified fan — `hostToken` or `fanId` — on its own: the session expired unrenewably (`expired`) or a renewal was refused (`rejected`, with the server's `code`). For a `fanId` fan it can arrive shortly after launch. The fan is now anonymous; `logout()` never emits it |
 
 Events are Dart sealed classes — switch over the event instance:
@@ -1022,9 +1209,9 @@ What to know before you build on it:
   return path for the message that asked: data reaches a page only as the answer to a request it just
   made. Since 0.5.0 the SDK speaks first in exactly one way — the session-change signal, a constant,
   payload-free event it dispatches in the game pages it owns when the answer they would get changes:
-  a session renewed or revoked, a new fan identified or a fan signed out, an `identify` that fails
-  while a fan is signed in or a reply is set, a value you set or clear with `setBridgeReply`. It
-  tells a game *that* the answer changed, never what it became: the game asks
+  a session renewed or revoked, a fan identified — a new one, or the same one again — or signed out,
+  an `identify` that fails while a fan is signed in or a reply is set, a value you set or clear with
+  `setBridgeReply`. It tells a game *that* the answer changed, never what it became: the game asks
   again and is answered on this same channel.
 
 The normative request and reply envelopes, the registry and the origin rules are in `SPEC.md` § 13.8.
@@ -1103,9 +1290,9 @@ loaded again and keeps the way they came.
 
 ### Safe areas
 
-On iOS the SDK keeps the top and the sides of its WebViews **inside the safe area**: the hub and the membership panel start below the status bar (notch and Dynamic Island included), which sits on a plain band in the system background colour rather than on the Fanzone's own background. If your app sets the status bar style itself rather than per view controller (`UIViewControllerBasedStatusBarAppearance` set to `NO`), the band follows the style in force when the surface opens: black under light text, white under dark text. A phone without a notch shows no band beyond the status bar's, and in landscape the band also runs along the side edges the system reserves.
+On iOS the SDK keeps the top and the sides of its WebViews **inside the safe area**: the hub and the membership panel start below the status bar (notch and Dynamic Island included), which sits on a plain band. The band takes the colour the page declares as its theme colour — the club's colour at the top of the panel — and the status bar text turns light or dark to stay legible over it; until the page declares one, the band is in the system background colour. If your app sets the status bar style itself rather than per view controller (`UIViewControllerBasedStatusBarAppearance` set to `NO`), the band follows the style in force when the surface opens instead: black under light text, white under dark text. A phone without a notch shows no band beyond the status bar's, and in landscape the band also runs along the side edges the system reserves.
 
-**At the bottom, the three surfaces differ on iOS.** Since 0.5.0 the **hub runs to the bottom edge of the screen**, under the home indicator, with no band there: its page keeps its last content clear of the indicator itself, the way it already did on Android. The **membership panel ends above the home indicator**, on the same band as at its top, because its page does not make room for the indicator. The **game sheet ends above the home indicator** too, on a plain band, so a game's bottom button never sits under it. This holds in portrait, in landscape and on iPad alike.
+**At the bottom, the surfaces differ on iOS.** The **hub** and the **membership panel** **run to the bottom edge of the screen**, under the home indicator, with no band there: their page keeps its last content clear of the indicator itself, the way it already did on Android. The hub does since 0.5.0; up to 0.5.2 the panel ended above the home indicator, on a plain band. The **game sheet ends above the home indicator**, on a plain band, so a game's bottom button never sits under it. This holds in portrait, in landscape and on iPad alike.
 
 On Android the WebViews are laid out **edge-to-edge** and the chromeless Fanzone pads its own content via `env(safe-area-inset-*)`, clear of the cutout and the gesture bar. Native close affordances (the ✕ button) are inset below the system bars on both platforms. You do not need to do anything on the app side.
 
@@ -1190,16 +1377,4 @@ one of them blocks you, rather than planning around a version number.
   retry policy is yours to implement. The fan's
   Retry does re-run a refused publishable-key exchange, since 0.4.3 — see *When a surface does not
   load* above for what it recovers and what it cannot.
-- **Two build-time warnings you will see and can ignore, on the Flutter channel.** Neither breaks the
-  build and neither has a workaround on your side:
-  - `flutter build apk` prints *"Your app uses the following plugins that apply Kotlin Gradle Plugin
-    (KGP): fastory_sdk … upgrade to a version that supports Built-in Kotlin"*. Flutter has dated the
-    deprecation; the plugin will move before it becomes an error.
-  - `flutter build ios` prints *"The following plugins do not support Swift Package Manager for
-    ios"*, listing `fastory_sdk`, then *"This will become an error in a future version of
-    Flutter"*, and falls back to CocoaPods, which succeeds. Built with the plugin as a local path
-    dependency, as the bundled example app is, it also prints *"Plugin fastory_sdk does not have
-    Swift Package Manager support for ios"*. This is about the **plugin's** iOS side only — the
-    native Swift channel described under *Install* is a real SwiftPM package and resolves normally.
-    Swift Package Manager support for the plugin is planned on our side.
 - Portrait and landscape are supported, but the hub content is designed mobile-first (portrait).

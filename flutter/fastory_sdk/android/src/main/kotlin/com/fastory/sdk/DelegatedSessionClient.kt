@@ -32,7 +32,13 @@ internal data class FastoryDelegatedSession(
 internal sealed class FastoryRefreshGrantResult {
     data class Renewed(val session: FastoryDelegatedSession) : FastoryRefreshGrantResult()
 
-    data class Failed(val outcome: FastoryRefreshGrantOutcome) : FastoryRefreshGrantResult()
+    data class Failed(val outcome: FastoryRefreshGrantOutcome) : FastoryRefreshGrantResult() {
+        /**
+         * The status the server answered with, null when none arrived. Outside what the outcome
+         * means, so two results with the same outcome stay equal.
+         */
+        var httpStatus: Int? = null
+    }
 }
 
 /**
@@ -329,6 +335,14 @@ internal object DelegatedSessionClient {
     }
 
     private fun refreshed(status: Int, body: String?): Result<String> {
+        if (status >= 0 && status !in 200..299 && body == null) {
+            // An answer with no entity still carries its status, which the activities pace on.
+            return Result.failure(
+                FastoryIdentityExchangeClassifier.error(
+                    FastoryIdentityExchangeClassifier.classify(status, null),
+                ).also { it.httpStatus = status },
+            )
+        }
         if (status < 0 || body == null) {
             return Result.failure(
                 FastoryIdentityExchangeClassifier.error(
@@ -346,7 +360,7 @@ internal object DelegatedSessionClient {
             return Result.failure(
                 FastoryIdentityExchangeClassifier.error(
                     FastoryIdentityExchangeClassifier.classify(status, apiCode),
-                ),
+                ).also { it.httpStatus = status },
             )
         }
         val token = json?.optString("token")?.ifBlank { null }
@@ -395,10 +409,12 @@ internal object DelegatedSessionClient {
         keepsRefreshToken: Boolean,
     ): Result<FastoryDelegatedSession> {
         if (status < 0 || body == null) {
+            // Still a network error to the host; the status an empty answer carried is kept for
+            // the activities, which pace a 429 or a 5xx whatever its body.
             return Result.failure(
                 FastoryIdentityExchangeClassifier.error(
                     FastoryIdentityExchangeClassifier.classifyNetwork("network"),
-                ),
+                ).also { if (status >= 0) it.httpStatus = status },
             )
         }
         val json = try {
@@ -411,7 +427,7 @@ internal object DelegatedSessionClient {
             return Result.failure(
                 FastoryIdentityExchangeClassifier.error(
                     FastoryIdentityExchangeClassifier.classify(status, apiCode),
-                ),
+                ).also { it.httpStatus = status },
             )
         }
         val token = json?.optString("token")?.ifBlank { null }
@@ -451,7 +467,7 @@ internal object DelegatedSessionClient {
                     httpStatus = status,
                     apiCode = json?.optString("code")?.ifBlank { null },
                 ),
-            )
+            ).also { it.httpStatus = status }
         }
         val token = json?.optString("token")?.ifBlank { null }
         val fanId = json?.let(::fanId)

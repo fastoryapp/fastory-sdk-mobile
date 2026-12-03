@@ -44,7 +44,7 @@ Two of those three restrictions are permanent and normative, not historical: the
 
 ## 2. Public API Surface
 
-The SDK exposes **eight operations** — `configure`, `openGames`, `close` (since 0.1), `identify`, `logout` and `setBridgeReply` (since 0.4.0), `openMembership` (since 0.5.0), and `setHostTokenProvider` (since 0.5.0) — and **one event stream** carrying the eleven events of § 5.3. Signatures below are normative; implementations MUST match them exactly. **The blocks below are the whole public surface, in both directions** (since 0.5.1): every name they declare MUST be public, and a native core MUST NOT make public, to Swift or Kotlin callers, a name they do not declare — a Kotlin class kept `internal` still reads as public in bytecode to a Java caller, and is no more API for it. A public name nobody declared is one an integrator can build against while nobody decided to publish it: § 10 does not lock it, yet withdrawing it still breaks that integrator's build. Each change is checked against these blocks.
+The SDK exposes **nine operations** — `configure`, `openGames`, `close` (since 0.1), `identify`, `logout` and `setBridgeReply` (since 0.4.0), `openMembership` (since 0.5.0), `setHostTokenProvider` (since 0.5.0), and `trackActivity` (since 0.6.0, § 14) — and **one event stream** carrying the twelve events of § 5.3. Signatures below are normative; implementations MUST match them exactly. **The blocks below are the whole public surface, in both directions** (since 0.5.1): every name they declare MUST be public, and a native core MUST NOT make public, to Swift or Kotlin callers, a name they do not declare — a Kotlin class kept `internal` still reads as public in bytecode to a Java caller, and is no more API for it. A public name nobody declared is one an integrator can build against while nobody decided to publish it: § 10 does not lock it, yet withdrawing it still breaks that integrator's build. Each change is checked against these blocks.
 
 **Two of the senses the word *surface* carries here can be read for one another, so this is which is which.** One is a web view the SDK presents — the hub, or a game: that is `FastorySurface` in the API (§ 2.2–2.4, § 5.3) and *web surface* in § 13. The other is a set of exported names — *the public surface* of this section, *the two native API surfaces*, *the Dart surface*. Which one a sentence means follows from what it is about: a surface that loads, fails or is presented is the first; a surface a host compiles against is the second. Where it means an area of exposure instead — *a leak surface*, *an assertion surface* — it is neither of the two; that is the ordinary English word.
 
@@ -187,6 +187,9 @@ public protocol FastoryEventsDelegate: AnyObject {
 
     // since 0.5.0 — defaulted to a no-op in a protocol extension (§ 2.6.3)
     func fastoryIdentityRevoked(_ revocation: FastoryIdentityRevocation)
+
+    // since 0.6.0 — defaulted to a no-op in a protocol extension (§ 14.4)
+    func fastoryActivityNotCredited(_ notCredited: FastoryActivityNotCredited)
 }
 
 // since 0.4.0 — a surface that did not load (§ 9.1); `membership` added in 0.5.0 (§ 3.5)
@@ -255,6 +258,37 @@ public struct FastoryIdentityRevocation: Equatable {
 // the completion with the new JWT, or with `nil` when the host cannot supply one.
 public typealias FastoryHostTokenProvider = (@escaping (String?) -> Void) -> Void
 
+// since 0.6.0 — why `trackActivity` refused a call (§ 14.1); nothing entered the queue
+public enum FastoryActivityError: Error, Equatable {
+    case notConfigured
+    case fanNotIdentified
+    case invalidType
+    case invalidMetadata
+
+    /// The § 14.1 code of the case — `invalid_activity_type` for `.invalidType`.
+    public var code: String
+}
+
+// since 0.6.0 — why an activity left the queue without a star (§ 14.4); raw values are the wire names
+public enum FastoryActivityNotCreditedReason: String {
+    case typeCapReached, sdkCapReached, noCurrentSeason, rejected, queueFull, expired
+}
+
+public struct FastoryActivityNotCredited: Equatable {
+    public let activityType: String
+    public let metadata: [String: Any]
+    public let reason: FastoryActivityNotCreditedReason
+    /// The API's code; non-nil only for `.rejected` when the refusal named one.
+    public let code: String?
+
+    // So a host can build one to test its delegate.
+    public init(activityType: String, metadata: [String: Any] = [:],
+                reason: FastoryActivityNotCreditedReason, code: String? = nil)
+
+    // `metadata` compared as a property-list dictionary.
+    public static func == (lhs: FastoryActivityNotCredited, rhs: FastoryActivityNotCredited) -> Bool
+}
+
 // since 0.4.0 — what a web surface may ask the native side to answer (§ 13.8.3). An enum, not a
 // free string: the request registry is a security boundary, so a host cannot name a type outside it.
 public enum FastoryBridgeRequestType: String, CaseIterable {
@@ -287,6 +321,9 @@ public enum Fastory {
     // since 0.5.0 (§ 2.6.3). The provider the SDK asks when a delegated session must be renewed,
     // and at its registration for a `hostToken` fan restored without a session; `nil` unregisters it.
     public static func setHostTokenProvider(_ provider: FastoryHostTokenProvider?)
+
+    // since 0.6.0 (§ 14.1). Returns at once; a refusal throws `FastoryActivityError`.
+    public static func trackActivity(_ type: String, metadata: [String: Any] = [:]) throws
 }
 ```
 
@@ -295,7 +332,7 @@ public enum Fastory {
 - `close()` MUST dismiss the game sheet (if any) and the presented surface, in that order, emitting `gameClosed` then that surface's closing event.
 - `eventsDelegate` is `weak`: the host app MUST retain its delegate for the lifetime of the session, or events stop being delivered.
 - `identify(_:completion:)` and `logout(completion:)` are non-throwing and non-blocking (§ 2.6.1); every outcome arrives through the completion, on the main thread. The `completion` is optional so a host that only watches `fastoryIdentityResolved` can ignore it — but the errors of § 2.6 are reported **only** there, never as an event.
-- Every callback added after v0.1 — `fastoryBridgeMessage`, `fastoryIdentityResolved` and `fastorySurfaceLoadFailed` in 0.4.0, `fastoryMembershipOpened`, `fastoryMembershipClosed` and `fastoryIdentityRevoked` in 0.5.0 — MUST have a default no-op implementation in a protocol extension, so a host written against the v0.1 delegate keeps compiling. That is what makes this surface additive while Dart's is source-breaking (§ 10): the list must stay complete, or the next release adds one more and breaks a conformer that never asked for it.
+- Every callback added after v0.1 — `fastoryBridgeMessage`, `fastoryIdentityResolved` and `fastorySurfaceLoadFailed` in 0.4.0, `fastoryMembershipOpened`, `fastoryMembershipClosed` and `fastoryIdentityRevoked` in 0.5.0, `fastoryActivityNotCredited` in 0.6.0 — MUST have a default no-op implementation in a protocol extension, so a host written against the v0.1 delegate keeps compiling. That is what makes this surface additive while Dart's is source-breaking (§ 10): the list must stay complete, or the next release adds one more and breaks a conformer that never asked for it.
 
 ### 2.3 Kotlin (Android)
 
@@ -339,6 +376,8 @@ interface FastoryEventsListener {
     fun onSurfaceLoadFailed(failure: FastoryLoadFailure) {}
     // since 0.5.0 (§ 2.6.3)
     fun onIdentityRevoked(revocation: FastoryIdentityRevocation) {}
+    // since 0.6.0 (§ 14.4)
+    fun onActivityNotCredited(notCredited: FastoryActivityNotCredited) {}
 }
 
 // since 0.4.0 — a surface that did not load (§ 9.1); `MEMBERSHIP` added in 0.5.0 (§ 3.5)
@@ -390,6 +429,24 @@ fun interface FastoryHostTokenProvider {
     fun provideHostToken(completion: (String?) -> Unit)
 }
 
+// since 0.6.0 — a refused trackActivity call (§ 14.1): `fan_not_identified`,
+// `invalid_activity_type` or `invalid_activity_metadata`. Before configure it throws
+// IllegalStateException instead, as openGames does.
+class FastoryActivityException(val code: String) : Exception(code)
+
+// since 0.6.0 — why an activity left the queue without a star (§ 14.4)
+enum class FastoryActivityNotCreditedReason {
+    TYPE_CAP_REACHED, SDK_CAP_REACHED, NO_CURRENT_SEASON, REJECTED, QUEUE_FULL, EXPIRED,
+}
+
+/** [code] is non-null only for [FastoryActivityNotCreditedReason.REJECTED], when the server named one. */
+data class FastoryActivityNotCredited(
+    val activityType: String,
+    val metadata: Map<String, Any?>,
+    val reason: FastoryActivityNotCreditedReason,
+    val code: String? = null,
+)
+
 // since 0.4.0 — what a web surface may ask the native side to answer (§ 13.8.3). An enum, not a
 // free string: the request registry is a security boundary, so a host cannot name a type outside it.
 enum class FastoryBridgeRequestType { USER_TOKEN }
@@ -422,6 +479,10 @@ object Fastory {
     // since 0.5.0 (§ 2.6.3). The provider the SDK asks when a delegated session must be renewed,
     // and at its registration for a `hostToken` fan restored without a session; null unregisters it.
     fun setHostTokenProvider(provider: FastoryHostTokenProvider?)
+
+    // since 0.6.0 (§ 14.1). Returns at once, from any thread.
+    @Throws(FastoryActivityException::class)
+    fun trackActivity(type: String, metadata: Map<String, Any?> = emptyMap())
 }
 ```
 
@@ -526,6 +587,29 @@ class FastoryIdentityRevoked extends FastoryEvent {
   final String? code;
 }
 
+// since 0.6.0 — an activity that left the device without a star (§ 14.4). `wireValue` is the
+// reason's name on the event channel, never the Dart case name.
+enum FastoryActivityNotCreditedReason {
+  typeCapReached('type_cap_reached'),
+  sdkCapReached('sdk_cap_reached'),
+  noCurrentSeason('no_current_season'),
+  rejected('rejected'),
+  queueFull('queue_full'),
+  expired('expired');
+
+  const FastoryActivityNotCreditedReason(this.wireValue);
+  final String wireValue;
+}
+
+class FastoryActivityNotCredited extends FastoryEvent {
+  const FastoryActivityNotCredited(this.activityType, this.metadata, this.reason, this.code);
+  final String activityType;
+  final Map<String, Object?> metadata;
+  final FastoryActivityNotCreditedReason reason;
+  /// The API's code; non-null only for [FastoryActivityNotCreditedReason.rejected] when it named one.
+  final String? code;
+}
+
 // since 0.4.0 — a surface that did not load (§ 9.1); `membership` added in 0.5.0 (§ 3.5)
 enum FastorySurface { hub, game, membership }
 
@@ -598,6 +682,12 @@ class Fastory {
   // since 0.5.0 (§ 2.6.3). The provider the SDK asks when a delegated session must be renewed,
   // and at its registration for a `hostToken` fan restored without a session; null unregisters it.
   static Future<void> setHostTokenProvider(FastoryHostTokenProvider? provider);
+
+  // since 0.6.0 (§ 14). Declares one activity of the identified fan; completes at once.
+  static Future<void> trackActivity(
+    String type, {
+    Map<String, Object?> metadata = const {},
+  });
 
   static Stream<FastoryEvent> get events;
 }
@@ -763,7 +853,20 @@ The whole of `identify` follows from one rule:
   erases everything local first, at once — the stored refresh token included (§ 7.5), so no later
   launch or renewal can find it — and only then asks the server to revoke that token's family
   (§ 2.6.3), best effort: `logout()` neither waits for that request nor fails when it does not go
-  through, and a family a device offline at that moment could not revoke expires on its own.
+  through, and a family a device offline at that moment could not revoke expires on its own. An
+  `identify` called after `logout()` decides the identity the SDK lands on, even when it resolves
+  before the sign-out has finished erasing: its fan stays identified, and, coming after a sign-out,
+  that `identify` emits `identityResolved`, for the fan or the anonymous visitor `logout()` signed
+  out as for any other.
+- **The last call decides.** The answer of an `identify` that a later `identify`, `logout()` or
+  replacing `configure` superseded changes nothing, whenever it arrives: no identity, no session, no
+  event. An `identify` refused at its pre-flight supersedes nothing, an earlier call still waiting
+  included. The superseded call's completion still reports its own outcome, so it says nothing about
+  the identity in force; a host reads that, once its latest call has completed, from
+  `Fastory.identity` on the native channels, or from that call's completion and events. The fan in
+  force before a superseded `identify` may not survive it: once that call's answer has arrived, the
+  SDK has begun replacing that fan, which then comes back only when a later call identifies it again
+  — announced, then, with `identityResolved`.
 - **A new `fanId` login ends the token family the SDK held before it.** Whether `identify(fanId)`
   resolves a different fan or the same one again, the SDK stores the refresh token the new login
   returned and asks the server to revoke the family of the one it replaces, best effort, as
@@ -777,7 +880,8 @@ The whole of `identify` follows from one rule:
   session handoff, the panel on the address it was opened at, whose page asks for the session again
   (§ 3.5). A transition that leaves the identified fan as it was MUST NOT reload either: the same fan
   identified again, the § 2.6.3 renewal, and a move between not identified and anonymous, neither of
-  which identifies anyone. § 7 holds the rule in full.
+  which identifies anyone. § 7 holds the rule in full, with the reload a superseded call's erasure
+  still owes the page it ran under.
 - `identify` MUST NOT block the caller, and MUST NOT throw across the bridge (§ 5.4). It MAY be called
   before or after `openGames()`. Calling it before `configure()` fails with `not_configured` — the same
   code `openGames()` already uses, not a new one.
@@ -846,10 +950,10 @@ fan who signed in to Fastory.
 **When the provider is asked for a fan restored without a session.** A `hostToken` fan restored at
 launch has no session (*Persistence* below) until a host assertion is re-exchanged for it, and a host
 may register its provider before `configure` or after it. While that fan has no session, the SDK MUST
-ask the provider at each of three moments: **at `configure`**, when a provider is registered by then;
+ask the provider at each of four moments: **at `configure`**, when a provider is registered by then;
 **at the provider's registration**, when it comes after `configure` — on a later turn of the main
-thread, never from inside the host's own call; and **at each opening of the hub or the panel** that is
-not ignored (§ 2.1). It MUST NOT ask it for a fan who has a session — that session renews as
+thread, never from inside the host's own call; **at each opening of the hub or the panel** that is
+not ignored (§ 2.1); and, since 0.6.0, **at each attempt to send the fan's activities** (§ 14.3). It MUST NOT ask it for a fan who has a session — that session renews as
 *Renewal* above describes — nor for a `fanId` fan or an anonymous SDK, nor while a call to it is
 already in flight: one call at a time, as for every renewal, and a moment that comes during that call
 asks nothing more. A moment that comes while an `identify` is in flight still asks, since the
@@ -875,7 +979,8 @@ normative:
   session issued from it — so the other holder's next renewal is refused too.
 - **It renews silently at launch.** Once a `fanId` fan is rehydrated (*Persistence* below), the SDK
   presents the stored token at once — the previous launch's embed session is not kept (§ 7.5) — and
-  presents it again whenever the embed session has expired or its refresh was refused. Neither emits
+  presents it again whenever the embed session has expired or its refresh was refused, and, since
+  0.6.0, when an attempt to send the fan's activities finds them without a session (§ 14.3). Neither emits
   `identityResolved` nor reloads a surface (§ 2.6.1, § 7): the fan was already identified. While the
   launch renewal is in flight, a page's request for the fan's token waits for it, and so does the
   hub's opening, 3 seconds at most (§ 13.8.2), so that both start signed in.
@@ -1037,7 +1142,7 @@ The configured base URL origin (scheme + host + port) is referred to below as th
 | `staging` | `https://api.staging.fastory.io` |
 | `development` | the same `developmentBaseUrl` as the Fanzone base — an integrator serving a development Fanzone serves its API too |
 
-Only the publishable-key path reaches it (`POST {apiBase}/sdk/auth/bootstrap`, § 2.5). The deprecated `fanzoneSlug` path calls no endpoint at all, which is what makes it safe to ship ahead of an API deployment.
+Only the publishable-key path reaches it (`POST {apiBase}/sdk/auth/bootstrap`, § 2.5), and so, since 0.6.0, does the sending of an identified fan's activities (`POST {apiBase}/sdk/activities`, § 14.3). The deprecated `fanzoneSlug` path calls no endpoint at all, which is what makes it safe to ship ahead of an API deployment.
 
 ### 3.2 Hub URL (WebView A)
 
@@ -1330,6 +1435,24 @@ the Dart side calls the registered provider and returns its result.
 - The call is asynchronous and non-blocking: the native side MUST NOT stall the SDK waiting for it, and
   a host that never answers is treated as `null`.
 
+#### `trackActivity` (since 0.6.0)
+
+Argument: a `Map<String, Object?>` carrying the activity (§ 14.1):
+
+```json
+{ "type": "article_read", "metadata": { "articleId": "a-123" } }
+```
+
+- Both keys are always present: a call without metadata sends `{}`, never `null`.
+- The values cross the channel as the host wrote them; the native side applies every rule of § 14.1
+  to them, in its order, since a host may drive the channel directly. Dart's own refusals, before the
+  channel, are the ones § 14.1 lists.
+- A native side MUST read an absent or `null` `metadata` as `{}`, and MUST refuse a `type` that is not
+  a string, or a `metadata` that is not an object keyed by strings, at the step of § 14.1 that
+  argument belongs to — never ahead of `not_configured` and `fan_not_identified`.
+- Returns `null` once the activity is accepted, before anything is sent. A refusal fails with one of
+  the codes of § 5.4.
+
 ### 5.3 Events
 
 Each event is a `Map<String, Object?>` with a `type` discriminator:
@@ -1347,6 +1470,7 @@ Each event is a `Map<String, Object?>` with a `type` discriminator:
 | `identityResolved` | `{"type": "identityResolved", "mode": "anonymous", "fanId": null}` | `identify` resolved an identity (§ 2.6) — *since 0.4.0* |
 | `surfaceLoadFailed` | `{"type": "surfaceLoadFailed", "surface": "hub", "reason": "rejected", "code": "sdk_key_revoked", "statusCode": null}` | A surface did not load (§ 9.1). `surface` is `"hub"`, `"game"` or, since 0.5.0, `"membership"` — *since 0.4.0* |
 | `identityRevoked` | `{"type": "identityRevoked", "reason": "expired", "code": null}` | The SDK dropped an identified fan — `hostToken` or `fanId` — **on its own** (§ 2.6.3): a session that expired with no way to renew, or a background renewal the API refused, a `fanId` fan's launch renewal included. `reason` is `expired` (no `code`) or `rejected` (with the API's `code` when it named one). The fan is now anonymous — *since 0.5.0* |
+| `activityNotCredited` | `{"type": "activityNotCredited", "activityType": "article_read", "metadata": {"articleId": "a-123"}, "reason": "type_cap_reached", "code": null}` | An activity left the device without a star (§ 14.4). `reason` is one of the six names of § 14.4; `code` is non-null only for `rejected`, when the API named one — *since 0.6.0* |
 
 Ordering guarantees:
 
@@ -1429,6 +1553,16 @@ never on the message:
 **pre-flight** codes are decided before anything is attempted and leave the **current** identity
 exactly as it was. The three **resolution failures** leave the SDK **anonymous** — a code returned
 there is never a code returned *instead of* cleaning up.
+
+Activity failures (`trackActivity`, since 0.6.0) — reported in this order, the first that holds,
+save the refusals Dart makes before the channel, which may come ahead of any of them (§ 14.1):
+
+| Code | Meaning |
+|---|---|
+| `not_configured` | `configure` was never called. The same code `openGames` and `identify` use |
+| `fan_not_identified` | The SDK holds no identified fan |
+| `invalid_activity_type` | `type` is blank, longer than 255 UTF-16 code units, or holds U+0000 or an unpaired surrogate |
+| `invalid_activity_metadata` | `metadata` is not a JSON object § 14.1 accepts, or its canonical text is longer than 4,096 bytes |
 
 Bridge failures (`setBridgeReply`, since 0.4.0):
 
@@ -1539,7 +1673,7 @@ transition:
 | No fan → a fan: an `identify` resolving `hostToken` or `fanId` | MUST reload, signed in as that fan |
 | Fan A → fan B | MUST reload, signed in as B |
 | A fan → no fan: `logout()`, a § 2.6.3 revocation, an `identify(anonymous)`, or an `identify` that fails and lands anonymous (§ 2.6.1) | MUST reload, anonymous |
-| The same fan identified again (§ 2.6.1) | MUST NOT reload |
+| The same fan identified again (§ 2.6.1) | MUST NOT reload, unless a superseded call's erasure ran under the page (below) |
 | The § 2.6.3 renewal — same fan, fresh session | MUST NOT reload |
 | Not identified ↔ anonymous | MUST NOT reload — nobody is identified on either side |
 
@@ -1548,6 +1682,16 @@ transition:
   when there is none. The panel reloads on the § 3.5 address it was opened at, its sequence included,
   and its page asks for the session in force then. Reloading earlier would load the previous fan's cookies, or
   have the erasure remove the new fan's.
+- **An erasure whose call was superseded still reloads.** An `identify` that a later call superseded
+  lands nothing (§ 2.6.1), yet an erasure it had already started still removes the web data the page
+  on screen was loaded with. When that erasure completes and the fan the page was loaded for is still
+  the one in force — the same fan identified again meanwhile — the presented hub or panel MUST reload,
+  as that fan.
+- **Erasures that overlap reload the surface once.** A reload due while another erasure is still
+  running waits for it: the surface reloads once, when the last running erasure completes, under the
+  identity in force then. An erasure that has not completed within 10 seconds stops holding back
+  that reload; the transition it belongs to still waits for it, and a surface that reloaded meanwhile
+  reloads again once it completes.
 - **It is not a new presentation.** It emits no opening or closing event (§ 5.3), and a reload that
   fails is a failure after the surface opened (§ 9.1). It is a new document, though: the fan's place
   in the page — its scroll position, a tab its address does not carry — is not kept, and the surface
@@ -1622,6 +1766,14 @@ that reads a cookie and keeps identifying them to the one that asks the SDK inst
 store a page can reach, so per-origin erasure does not touch it either — and kept, it would sign the
 previous fan back in at the next launch.
 
+**And it MUST erase the previous fan's activities** (§ 14.2), since 0.6.0 — with one exception, an
+`identify` that fails past its pre-flight (§ 2.6.1). That failure is the network's as often as the
+fan's, so the activities stay on the device, are sent for no one, and wait for the same fan to be
+identified again. Whether a later call erases them is decided against the fan who owns them, not
+against the identity in force (§ 14.2): after such a failure, `identify(anonymous)` erases them
+although it changes no identity, and the same fan identified again keeps them although the identity
+changes. Kept past a change of fan, they would be credited to the next one.
+
 > **iOS 17's per-identifier store is deliberately not used.** `WKWebsiteDataStore(forIdentifier:)`
 > would give atomic isolation, but the SDK floors at iOS 15, so the enumerated path above has to exist
 > regardless — and it is the only path Android can have at all. Adopting the store would add a second,
@@ -1675,10 +1827,10 @@ are erased together.
 
 The two platforms hold the safe area differently, and each rule below is normative for the platform it names:
 
-- **iOS: the SDK holds the top and the sides of the safe area natively, and the hub's page runs to the bottom edge** (the safe area since 0.4.5, the bottom edge since 0.5.0). The hub view MUST pin WebView A to the safe area at the top and on the sides — below the status bar, notch and Dynamic Island included, and clear of the edges the system reserves at the sides in landscape — so the page starts below the status bar from its very first frame, prepared off screen or not. A page prepared off screen is handed its `env(safe-area-inset-*)` values only after its first layout in a window, so a layout that left the page to pad its top painted the first frame of a prepared hub under the status bar; held natively, the top and side insets the page reads are zero, and native and web margins never add up. At the bottom the hub view MUST pin WebView A to the bottom edge of the view, under the home indicator, in portrait, in landscape and on iPad alike: the hub page keeps its last content clear of the indicator itself, from `env(safe-area-inset-bottom)`, and no band is painted there. The SDK MUST disable the WebView's automatic content-inset adjustment: a scroll view that adjusted for the insets would absorb the bottom one, which would then reach the page not at all, or twice. The status bar sits on a band the hub view paints in the system background colour, as do the side edges the system reserves in landscape. When the host application sets the status bar style itself rather than per view controller (`UIViewControllerBasedStatusBarAppearance` set to `NO`), that band MUST follow the style in force when the hub appears — black under light text, white under dark text — so the status bar stays legible. The hub's error view (§ 9) MUST reach the bottom edge of the view too, so no strip of the page shows beneath it, and MUST keep its message and its actions inside the safe area. The game sheet MUST pin WebView B to the safe area on every edge, the bottom included: presented as a sheet in portrait it has no top inset to give, so a game's content ends above the home indicator, on a band in the system background colour — the sheet's band does not follow the host's status bar style, since it leaves no band under the status bar; where the sheet fills the screen, in landscape, the side insets apply as on the hub.
+- **iOS: the SDK holds the top and the sides of the safe area natively, and the hub's page runs to the bottom edge** (the safe area since 0.4.5, the bottom edge since 0.5.0). The hub view MUST pin WebView A to the safe area at the top and on the sides — below the status bar, notch and Dynamic Island included, and clear of the edges the system reserves at the sides in landscape — so the page starts below the status bar from its very first frame, prepared off screen or not. A page prepared off screen is handed its `env(safe-area-inset-*)` values only after its first layout in a window, so a layout that left the page to pad its top painted the first frame of a prepared hub under the status bar; held natively, the top and side insets the page reads are zero, and native and web margins never add up. At the bottom the hub view MUST pin WebView A to the bottom edge of the view, under the home indicator, in portrait, in landscape and on iPad alike: the hub page keeps its last content clear of the indicator itself, from `env(safe-area-inset-bottom)`, and no band is painted there. The SDK MUST disable the WebView's automatic content-inset adjustment: a scroll view that adjusted for the insets would absorb the bottom one, which would then reach the page not at all, or twice. The status bar sits on a band the hub view paints, as do the side edges the system reserves in landscape: in the theme colour the page declares (`<meta name="theme-color">`), with a status bar style whose text contrasts with that colour, following it whenever the page declares or changes it; in the system background colour, with the default style, while the page declares none. When the host application sets the status bar style itself rather than per view controller (`UIViewControllerBasedStatusBarAppearance` set to `NO`), that band MUST follow the style in force when the hub appears — black under light text, white under dark text — whatever the page declares, so the status bar stays legible. The hub's error view (§ 9) MUST reach the bottom edge of the view too, so no strip of the page shows beneath it, and MUST keep its message and its actions inside the safe area. The game sheet MUST pin WebView B to the safe area on every edge, the bottom included: presented as a sheet in portrait it has no top inset to give, so a game's content ends above the home indicator, on a band in the system background colour — the sheet's band does not follow the host's status bar style, since it leaves no band under the status bar; where the sheet fills the screen, in landscape, the side insets apply as on the hub.
 - **Android: the SDK lays its WebViews out edge-to-edge.** The chromeless Fanzone (`chrome=0`) applies its own `env(safe-area-inset-*)` padding, so the web content stays clear of the cutout and the gesture bar. The hub view MUST lay out WebView A edge-to-edge (pinned to the view bounds, not the safe area) so the Fanzone fills the screen top and bottom, and MUST show a black background only during load. The game bottom sheet fills its window edge-to-edge the same way, under the status bar included, the page padding itself there as it does under the cutout.
 - The native close affordances — the hub's, and the game sheet's own — MUST remain inside the safe area, on both platforms.
-- **The membership panel** (since 0.5.0) is presented the way the hub is (§ 2.2), so every rule above that names the hub view binds the panel's view the same way, on both platforms — its close affordance and its band included — save the bottom edge on iOS. The panel's page pads nothing for the home indicator, so on iOS the panel's view MUST pin its WebView to the safe area on every edge, the bottom included, and its error view stops at the safe area with it; the band then also fills the strip behind the home indicator, in the colour the band under the status bar takes.
+- **The membership panel** (since 0.5.0) is presented the way the hub is (§ 2.2), so every rule above that names the hub view binds the panel's view the same way, on both platforms — its close affordance, its band and, on iOS, its bottom edge included. The panel's page keeps its last content clear of the home indicator itself, from `env(safe-area-inset-bottom)`, so on iOS the panel's view MUST pin its WebView to the bottom edge of the view, and its error view MUST reach that edge too, its message and its actions kept inside the safe area. Up to 0.5.2 the panel's view stopped at the safe area on iOS, and the band filled the strip behind the home indicator.
 
 ---
 
@@ -1723,7 +1875,7 @@ The two platforms hold the safe area differently, and each rule below is normati
   one, so it follows this rule too; the address of an earlier resolution does not count as known. A cover rather than a hidden page: a WebView taken off screen may hold back its
   own drawing, and with it the signal that the new document is ready. It is purely visual: the
   opening events (§ 9.1) are decided as before.
-- No automatic retries, no offline caching in v0.1. A load the platform's rebuild starts is not a retry of the failed one: a game sheet rebuilt with its screen reloads its page, and since 0.5.0 a container the platform rebuilds while it shows the error view loads its surface again, as its first opening did (§ 2.1).
+- No automatic retry of a failed load, and no offline copy of a surface: a page that cannot load shows the error view until Retry. The one thing the SDK keeps on the device to send later is the activities the host declares (§ 14), never a page. A load the platform's rebuild starts is not a retry of the failed one: a game sheet rebuilt with its screen reloads its page, and since 0.5.0 a container the platform rebuilds while it shows the error view loads its surface again, as its first opening did (§ 2.1).
 
 ### 9.1 Reporting a failed load to the host (since 0.4.0)
 
@@ -1833,9 +1985,67 @@ Implementations MUST report:
 
 - The SDK follows **Semantic Versioning 2.0.0** (`MAJOR.MINOR.PATCH`). The public API surface defined in § 2 and the platform channel contract in § 5 are the compatibility boundary: breaking either requires a MAJOR bump.
 - Releases are tagged `sdk-vX.Y.Z` (e.g. `sdk-v0.1.0`).
-- Distribution repository: **`KrashStudio/fastory-sdk-mobile`** (GitHub, **public, release-only**) — it receives the clean release package per version, with no development history. Each release carries **two tags on the same commit**: `sdk-vX.Y.Z`, canonical for the Flutter channel and the GitHub Release, and the bare `X.Y.Z`, which exists only because SwiftPM resolves nothing else. A host pinning `ref: sdk-vX.Y.Z` on the Flutter channel and a host whose SwiftPM requirement resolves `X.Y.Z` are on the same code.
+- Distribution repository: **`fastoryapp/fastory-sdk-mobile`** (GitHub, **public, release-only**) — it receives the clean release package per version, with no development history. Each release carries **two tags on the same commit**: `sdk-vX.Y.Z`, canonical for the Flutter channel and the GitHub Release, and the bare `X.Y.Z`, which exists only because SwiftPM resolves nothing else. A host pinning `ref: sdk-vX.Y.Z` on the Flutter channel and a host whose SwiftPM requirement resolves `X.Y.Z` are on the same code.
 - **Three channels, one version.** Two ship from that repository: the **Flutter plugin** (`flutter/fastory_sdk`) since v0.1, and the **native Swift package** (root `Package.swift` + `Sources/FastorySDK`) since **v0.2.0** — `Package.swift` is at the root because SwiftPM cannot resolve a package held in a subdirectory. The third, the **native Android library** `io.fastory:fastory-sdk` on Maven Central, since **v0.5.1**, is the Kotlin core itself, published by the same release at the version of the two tags; a version Central holds is never replaced, so a defect is fixed forward, as for a tag. A React Native wrapper follows in a later version; it is the only channel still unshipped.
-- This spec version: **0.5.2**. The public names in § 2 and the channel contract in § 5 are locked (they ship in third-party integrations); any later normative change requires a new spec version and a coordinated SDK release. **The lock covers what § 2 declares, and nothing else**: a name a core made public without § 2 declaring it was never part of the contract, so withdrawing it is a source break to announce, not a change to the surface this section locks.
+- This spec version: **0.6.0**. The public names in § 2 and the channel contract in § 5 are locked (they ship in third-party integrations); any later normative change requires a new spec version and a coordinated SDK release. **The lock covers what § 2 declares, and nothing else**: a name a core made public without § 2 declaring it was never part of the contract, so withdrawing it is a source break to announce, not a change to the surface this section locks.
+- **Changes in 0.6.0.** The live game pages are told of every `identify` that hands the fan a
+  new session, the same fan included; the host can declare its fan's activities, which the SDK
+  carries to Fastory to be credited, network or not; on iOS the membership panel runs to the
+  bottom edge, as the hub does, and the band under the status bar takes the page's theme colour;
+  and the answer of an `identify` that a later call superseded changes nothing.
+
+  **The last call decides** (§ 2.6.1, amended). An `identify` answer — a resolved fan or a failure —
+  that lands after a later `identify`, `logout()` or replacing `configure` no longer stores an
+  identity, a session or a fan kept across launches, and emits nothing; its completion still
+  reports its own outcome. Before, such an answer could sign back in a fan the host had just signed
+  out, or sign out a fan identified after it, on both platforms. On iOS, the fan `logout()` signed
+  out and identified again before its erasure ends is now announced with `identityResolved`, as
+  Android already did, and so is anonymous identified again after a `logout()` from anonymous, or a
+  fan identified again while an `identify` replacing it still erases. A fan that a superseded answer
+  had begun replacing stays signed out until a later call identifies it again. A hub or panel on
+  screen whose web data a superseded answer's erasure removed reloads as the fan still in force, and
+  erasures that overlap reload it once, when the last completes; one still running after 10 seconds
+  stops delaying the reload another change owes (§ 7):
+  on Android, a fan identified while another identity change still erased reloaded it at once,
+  inside that erasure. No name and no channel shape moves.
+
+  **Panel bottom edge on iOS** (§ 8, amended). The panel's view pins its WebView, and its error
+  view, to the bottom edge of the view rather than to the safe area, so no band shows under the
+  home indicator any more; the panel's page keeps its last content clear of the indicator itself.
+  Nothing changes in the host's code.
+
+  **Band in the page's theme colour on iOS** (§ 8, amended). On the hub and the panel, the band
+  under the status bar takes the colour the page declares as its theme colour, and the status bar
+  text turns light or dark to stay legible over it; a page that declares none keeps the system
+  background. A host that sets the status bar style itself keeps the band it had. Nothing changes
+  in the host's code.
+
+  **Activities** (§ 14, new). `trackActivity(type, metadata)` declares one activity of the identified
+  fan and returns at once; the SDK keeps it on the device for that fan, at most 100 activities for 7
+  days, and sends it as soon as it can, with no network watching and no new permission.
+  `activityNotCredited` tells the host of each activity that earned no star, with its reason. Five
+  sections are amended to match: § 9 and § 12, since the SDK still observes and reports nothing of
+  its own and the activities the host declares are the one thing it keeps to send later; § 7.4,
+  whose transitions erase the previous fan's activities too; § 2.6.3, whose renewals also run when
+  an attempt to send finds the fan without a session; and § 3.1, which names the new request to the
+  API. A Dart host meets one source break: `FastoryEvent` is
+  sealed, so the new event breaks an exhaustive `switch` without a `default:`, as each event added
+  since 0.4.0 did. On the Flutter channel, § 2.4 declares the Dart surface, and § 5.2,
+  § 5.3 and § 5.4 its method, its event and its codes; § 14.1 lets Dart refuse, ahead of the other
+  checks, a string the channel would rewrite — one holding an unpaired surrogate, and on iOS one
+  starting with U+FEFF.
+
+  **A same-fan `identify` signals the live games** (§ 2.6.1, § 13.9.2). § 13.9.2 said that an
+  `identify` resolving the identity already in force MUST NOT fire, reading § 2.6.1 as making it
+  observable as nothing and the page's session as still valid. That no longer holds: since a new
+  `fanId` login revokes the family the SDK held before it, the same fan no longer means a session
+  still valid, and a page may have read no session at all — a fan restored at launch whose session
+  never came back, an answer the host cleared by hand. § 13.9.2 now fires on every resolution,
+  whoever stood before, once, after the new session stands behind the answer. Both platforms change
+  behaviour: a same-fan resolution sent no signal, so a live game kept the session it had read —
+  none, or one the server had ended. A host has nothing to do: the signal reaches the game pages,
+  never the host, `identityResolved` is still emitted only when the resolved identity changes, and
+  the presented hub or panel still reloads only when the identified fan changes (§ 7).
 - **Changes in 0.5.2.** An `identify` that fails over a fan now tells the live games, as
   `logout()` does; every game the SDK opens keeps its link's parameters as written and is
   augmented alike; a `hostToken` fan restored without a session is re-exchanged through a
@@ -2334,7 +2544,7 @@ what the SDK does not do, full stop; § 10 carries what changed when.
 |---|---|
 | Host-app session sharing | The SDK never reads or writes the host application's own session. `logout()` (§ 2.6) signs the fan out of Fastory only — it MUST NOT touch the host app's session, and signing out of the host app does not sign the fan out of Fastory |
 | Verifying identity assertions | The SDK carries a `hostToken` to the API; it never validates one. Signature, audience and expiry are checked server-side, so a host MUST NOT treat a successful `identify` call as proof it minted a valid token |
-| Analytics | No SDK-side tracking; only `utm_source=sdk` attribution on game URLs |
+| Analytics | No SDK-side tracking: the SDK observes and reports nothing of its own. It carries only the activities the host declares (§ 14), and adds `utm_source=sdk` attribution on game URLs |
 | Push notifications | — |
 | OTA / remote configuration | Configuration is compile-time via `configure` |
 | JS ↔ native `postMessage` bridge | **Shipped in 0.4.0 — see § 13**, reply direction included (§ 13.8): the web posts, and the web asks and is answered. Since 0.5.0 the native side may also *signal* — one constant, data-free event (§ 13.9). What stays out of scope is native pushing of **data** into a page — plus haptics and share |
@@ -2983,16 +3193,21 @@ The signal follows the truth the standing answer describes, and fires exactly wh
 
 | Transition | Signal |
 |---|---|
-| The answer is **populated** — an `identify` resolves a fan where none or a different one stood, or the host sets it (§ 5.2) | fires |
+| The answer is **populated** — an `identify` resolves a fan and puts the session it minted behind the answer, whoever stood before: none, a different fan, or the same fan (§ 2.6.1); or the host sets it (§ 5.2) | fires |
 | The answer is **replaced** by the § 2.6.3 renewal — same fan, fresh session | fires |
 | The answer is **revoked** — `logout()`, an `identify` resolving a different fan (§ 13.8.6), an `identify` that fails after it was committed to a resolution while a fan or an answer stood (§ 2.6.1), the § 2.6.3 lifecycle revocation, or the host clearing it (§ 5.2) | fires |
-| A call **re-asserts what already stands** — an `identify` resolving the identity in force, or a pre-flight rejection (§ 2.6.1) | MUST NOT fire |
+| A call **leaves the answer as it stood** — a pre-flight rejection (§ 2.6.1), an `identify(anonymous)` while no fan is identified, the SDK anonymous or not identified, or an `identify` that fails with neither a fan nor an answer standing | MUST NOT fire |
 | A `configure` **replaces the configuration** | MUST NOT fire — the § 2.1 teardown destroys the pages a signal would reach, and the § 13.8.6 revocation it implies is not observable by a page that no longer exists |
 
-The same-fan row holds even where the resolution re-minted the session behind the answer: § 2.6.1
-makes a same-fan `identify` observable as nothing, and this channel is part of that nothing — the
-page's session stays valid for its own lifetime either way. The § 2.6.3 renewal is the deliberate
-exception, because it exists precisely to replace a session that is about to stop being valid.
+A resolution of the same fan fires too, although § 2.6.1 has it erase nothing and emit no
+`identityResolved`: it puts a fresh session behind the answer, and a page still holding what it read
+before has no way to tell that it no longer holds the right session. It may have read none — a fan
+restored at launch whose session never came back, an answer the host cleared by hand — or a session
+that has just ended, since a new `fanId` login revokes the family the SDK held before it (§ 2.6.1).
+One rule covers the three without telling them apart, at the cost of one more request from each live
+page when a host repeats `identify`. A resolution fires once, after the new session stands behind the
+answer, including one that first revoked a different fan's. Only a call that leaves the answer as it
+stood stays silent.
 
 An `identify` that fails after it was committed to a resolution tells the live games what `logout()`
 tells them, but only when a page could have read something: an identified fan, or a standing answer,
@@ -3022,3 +3237,293 @@ expiry guard for the signal that never comes — an old SDK, a throttled page, n
 Re-request `fastory:user-token` (§ 13.8) and adopt the answer: a token means the session was renewed
 or the fan changed; `unavailable` means the fan is gone, and the page falls back to its anonymous
 behaviour. The reply tells the page everything the signal deliberately does not.
+
+---
+
+## 14. Activities (since 0.6.0)
+
+The host declares what its fan did — an article read, a video watched, a presence detected at the
+stadium — and the SDK carries it to Fastory, which credits the fan for it, network or not. The SDK
+still declares nothing of its own (§ 12): it carries what the host declares, and only that.
+
+A phone holds no proof that an activity happened, so anything the SDK sends, a fan could send too.
+What bounds it is the server's caps (§ 14.3), not the SDK.
+
+### 14.1 `trackActivity`
+
+`trackActivity(type, metadata)` declares one activity of the identified fan. **It returns at once**:
+it waits for no network and writes nothing before returning — the one read it may make on the
+caller's thread is the stored identity's (below) — and an activity that cannot be sent yet waits on
+the device (§ 14.2). It may be called from any thread, like every method § 2.7 does not restrict.
+
+| Argument | Rule |
+|---|---|
+| `type` | A string the host chooses, such as `article_read`. Not blank — neither empty nor made only of characters Unicode gives the `White_Space` property — at most **255 UTF-16 code units**, the unit the API counts in, and free of U+0000 and of unpaired surrogates, which the server cannot store. Sent as given: the SDK neither trims nor normalises it |
+| `metadata` | Optional, an empty object by default. A JSON object whose keys are strings at every level and whose values are strings, finite numbers, booleans, `null`, or arrays and objects of the same. **At most 4,096 bytes**, measured as the UTF-8 length of its **canonical JSON text** — the text ECMAScript's `JSON.stringify` writes for it: no whitespace, only the escapes it writes (`"`, `\`, control characters and lone surrogates), `/` and every other character written as is, each number in its shortest round-trip form (`1.0` is written `1`). A platform whose own encoder writes otherwise measures the canonical text, never its own, so the same metadata is accepted or refused on every platform alike |
+
+The call is **refused at once, and nothing enters the queue**, when one of these holds. They are
+checked in this order, and the first that holds is the one reported:
+
+| Code | Refused when |
+|---|---|
+| `not_configured` | `configure` was never called |
+| `fan_not_identified` | The SDK holds no identified fan: none was ever identified, the fan was signed out, revoked or dropped, or the SDK is anonymous. A fan restored at launch counts as identified (below) |
+| `invalid_activity_type` | `type` is blank, longer than 255 UTF-16 code units, or holds U+0000 or an unpaired surrogate |
+| `invalid_activity_metadata` | `metadata` is not a JSON object, holds a key that is not a string or a value JSON cannot carry — a non-finite number, a date, a platform object — at any depth, holds U+0000 or an unpaired surrogate in any key or string value, holds a key `__proto__`, or a key `constructor` whose value has a key `prototype`, at any depth, or its canonical text is longer than 4,096 bytes |
+
+**How each platform reports a refusal.** On the Flutter channel the method is `trackActivity`, its
+arguments `{"type": "article_read", "metadata": {"articleId": "a-123"}}`, its answer `null`, and a
+refusal a `PlatformException` carrying the code above (§ 5.4). Dart refuses on its own, with a
+`PlatformException` carrying `invalid_activity_metadata` and before anything reaches the channel,
+metadata the channel cannot carry — a `DateTime`, any value the standard codec rejects — and, with
+the code of the argument concerned, a `type` or a metadata string the channel would rewrite: one
+holding an unpaired surrogate, and on iOS one starting with U+FEFF, which the channel there drops.
+Those refusals alone may come ahead of any other code. The way back has
+the same limit on both Flutter platforms: an `activityNotCredited` string that starts with U+FEFF
+reaches Dart without it. Swift throws a `FastoryActivityError` carrying the code, `not_configured` included, as
+its `identify` reports that code through its own error type (§ 2.2). Kotlin throws an
+`IllegalStateException` before `configure`, as its `openGames` and `identify` do, and a
+`FastoryActivityException` carrying the code for the three others.
+
+The names each platform gives the surface of this section:
+
+```text
+Swift    Fastory.trackActivity(_ type: String, metadata: [String: Any] = [:]) throws
+         FastoryActivityError — notConfigured, fanNotIdentified, invalidType, invalidMetadata; `code`
+         FastoryEventsDelegate.fastoryActivityNotCredited(_ notCredited: FastoryActivityNotCredited)
+Kotlin   @Throws(FastoryActivityException::class)
+         Fastory.trackActivity(type: String, metadata: Map<String, Any?> = emptyMap())
+         FastoryActivityException — `code`
+         FastoryEventsListener.onActivityNotCredited(notCredited: FastoryActivityNotCredited)
+Dart     Fastory.trackActivity(String type, {Map<String, Object?> metadata = const {}}) → Future<void>
+         FastoryActivityNotCredited extends FastoryEvent
+All      FastoryActivityNotCredited — activityType, metadata, reason, code
+         FastoryActivityNotCreditedReason — typeCapReached, sdkCapReached, noCurrentSeason,
+                                            rejected, queueFull, expired (wire names in § 14.4)
+```
+
+The delegate and listener methods come with an empty default, like every callback added since v0.1,
+so no conformer of either breaks.
+
+**A fan restored at launch** (§ 2.6.3 *Persistence*) is identified as soon as the stored identity can
+be read, before their session returns. When `trackActivity` comes before the SDK has read that
+identity back, the call reads it itself rather than refusing — so `configure` then `trackActivity`
+behaves the same on every platform. While the device's protected data is unavailable (§ 2.7), nothing
+can be read, and the call is refused as `fan_not_identified`.
+
+An accepted call, before it returns:
+
+1. gives the activity an **identifier the SDK generates** — a random UUID, version 4, in lowercase —
+   sent unchanged on every attempt. The host neither supplies nor reads it;
+2. records the moment of the call as `occurredAt`, from the device's clock;
+3. records the activity's **owner**: the identity in force — its `mode` and `fanId` — and the
+   publishable key and environment of the configuration in force;
+4. adds the activity to the queue;
+5. counts as a trigger to send (§ 14.3), which starts an attempt unless § 14.3 holds it.
+
+Storing it is the SDK's own work, done after the call returns (§ 14.2).
+
+### 14.2 The queue
+
+- **At most 100 activities, each at most 7 days old**, its age counted from its `occurredAt` on the
+  device's clock — a clock set back makes an activity younger, and an age below 0 counts as 0. When
+  the queue is read back at launch, at every acceptance and before every request, the SDK first
+  removes the activities older than 7 days, reported as `expired` (§ 14.4) — except while the launch
+  renews a `fanId` fan restored at launch (§ 2.6.3 *Persistence*): until that renewal ends, however
+  long it takes, nothing is removed as expired, at read-back, at an acceptance or before a request,
+  and the removal runs once it has ended, whatever its outcome, so a queue that renewal erases
+  reports nothing — then, when accepting would make 101, the oldest by order of acceptance, reported
+  as `queue_full`. **An activity whose request
+  is in flight is never removed that way**: the next one goes in its place, and the answer decides
+  its fate.
+- **Oldest first.** Activities are sent in the order they were accepted.
+- **Stored, and read back before it is written.** The queue survives the app. The SDK stores it on a
+  queue of its own, in the order of the calls, never on the caller's thread (§ 2.7). It keeps it out
+  of device backups, like the stored refresh token (§ 7.5), and readable once the device has been
+  unlocked after a restart. Until it has read back what is stored, the SDK writes nothing to it — a
+  call accepted early in the launch, or before the device's first unlock, is held in memory and
+  added to the stored queue once it is read, never written over it. A write that fails keeps the
+  activity in memory, to be sent during this launch; nothing is reported. An event of
+  § 14.4 is emitted only once the removal it reports is stored, so an app killed in between does not
+  report the same activity twice.
+- **Each activity belongs to its owner** (§ 14.1), and is sent only while its owner is the identity in
+  force, with that identity's embed session (§ 2.6.3).
+- **Every comparison below is with the queue's owner**, not with the identity in force — they differ
+  after an `identify` that failed (below).
+- **What erases it.** These erase every activity in the queue, and report none of them: each follows a
+  change the host made, or one it can observe — `identityRevoked`, or a fan found anonymous at
+  launch — and nothing erased is sent afterwards.
+  - `logout()`;
+  - an `identify` that resolves another identity than the owner — another fan, the same `fanId`
+    through another mode, or `anonymous`, even when the SDK was already anonymous;
+  - a revocation the SDK performs on its own (§ 2.6.3, `identityRevoked`), or a stored identity it
+    lets go at launch (§ 2.6.3 *Persistence*);
+  - a `configure` with another publishable key or another environment, and a launch configured with
+    another key or environment than the queue's owner.
+- **What keeps it.** An `identify` that resolves the owner's identity keeps the queue, and sends it.
+  An `identify` refused at its pre-flight changes nothing. **An `identify` that fails past its
+  pre-flight keeps the queue for its owner** (§ 7.4): the SDK is then anonymous (§ 2.6.1), sends
+  nothing and refuses every new call (§ 14.1), and the activities already in the queue wait for the
+  owner's identity to be resolved again — or are erased by any of the changes above. That failure
+  leaves no stored identity, so the next launch finds the queue without a fan: it keeps it all the
+  same, for its owner. A `configure` under the same key and environment keeps the queue too,
+  whatever it does to the identity: the activities wait for their owner.
+- **Identifying a restored fan again, offline.** A fan restored at launch is already identified
+  (§ 2.6.3 *Persistence*), and their activities are accepted at once. A host that identifies them
+  again at every launch, while offline at the stadium, sees that `identify` fail with
+  `identify_network_error`: the activities declared before it are kept for the fan, but the SDK is
+  anonymous until an `identify` succeeds, and refuses the calls made in between. A host need not
+  identify a restored fan again; when it does, it is best done once the network is back.
+- **A `hostToken` fan without a session while offline depends on the host's provider** — a fan
+  restored at launch, or one whose session lapsed at the stadium. Their session returns only through
+  the provider's assertion (§ 2.6.3), every attempt to send asks for it (§ 14.3), and a provider that
+  answers `null`, fails or never answers revokes the fan (§ 5.2), which erases the queue. A provider
+  that needs the network to mint its assertion therefore costs the fan, offline, every activity the
+  queue held.
+
+### 14.3 Sending
+
+The SDK tries to send the queue:
+
+- after every accepted call;
+- when the application comes to the foreground — on Android the start of the process lifecycle, the
+  gate § 2.7 already reads; on iOS the application becoming active;
+- when the owner's session becomes available — a restored fan's session re-established, the same
+  identity resolved again, a renewal that lands;
+- **on a timer**, while the queue holds an activity of the identity in force that the last attempt
+  could not send. Its nominal delay is **30 seconds** after the first attempt that fails, doubled after
+  each attempt that fails again — whatever started it — and never above **15 minutes**; the delay
+  drawn is the nominal one **±20 %**, at random, so devices that lost the network together — a
+  stadium — do not come back at the same second, and a capped delay lies between 12 and 18 minutes.
+  It runs from the end of the attempt, returns to 30 seconds once an attempt sends every activity of
+  the identity in force, is not kept from one launch to the next, and runs only while the
+  application is in the foreground.
+
+Its rules:
+
+- **One attempt at a time, for the identity it began for.** A trigger during an attempt starts
+  nothing: the attempt reads the queue afresh before each request, so it also sends an activity
+  accepted meanwhile. A transition of § 14.2 that changes the identity in force or erases the queue
+  — never an equal `configure`, nor an `identify` refused at its pre-flight — ends the attempt: the
+  answer to its request in flight is ignored, with no removal, no event and no renewal, as a renewal
+  answers only for the fan it began for (§ 2.6.3); the attempt arms no timer, and a trigger after it
+  starts a new one. An answer for an activity no longer in the queue is ignored too.
+- **One request per activity, oldest first**, and the attempt ends at the first answer that keeps its
+  activity in the queue (table below): a network that failed one request would fail the next.
+- **The owner's session, or nothing.** An attempt sends only the activities of the identity in force,
+  with that identity's embed session. When that session is not available, the attempt sends nothing
+  and asks for it as § 2.6.3 renews — the stored refresh token presented again for a `fanId` fan, the
+  provider asked for a `hostToken` fan — one renewal at a time; the session's return starts the next
+  attempt. A renewal asked for this way that the server answers with a `429` or a `5xx` is paced
+  like the same answer to a request (below): renewals share their limits with the fans' sign-ins, and
+  a crowd must not spend them on retries. An attempt that finds a renewal already in flight — begun
+  at launch, before the session expires, or for any other reason — joins it rather than starting
+  another, and that renewal keeps its own reading of the answer: a session refresh answered with a
+  `429` or a `5xx` still falls back to the fan's own credential, and a `429` or a `5xx` from that
+  credential paces the attempt all the same while the renewal still retries or revokes as it would
+  with no activity waiting. Only a renewal an attempt began stops at such an answer, at either step,
+  with no retry of its own; when the SDK needed a renewal on its own account meanwhile, that need
+  keeps its retry. A renewal that gets no answer at all follows the
+  network-error rule instead, as it cost the server nothing.
+- **One renewal per `401`, never two in a row.** A `401` asks for a renewal; a `401` on the first
+  request sent after a renewal that a `401` asked for — whichever attempt sends it — keeps the
+  activity, asks for none, and is paced like a `5xx`. A session the server keeps refusing is not
+  renewed in a loop.
+- **After a `429` or a `5xx`, the server sets the pace.** Until the timer's delay has run — counted in
+  elapsed time, the background included — no trigger starts an attempt, the session's return
+  included; after a network error every trigger still does, which costs the server nothing.
+- **No network watching.** The SDK MUST NOT observe connectivity, ask for any permission, or hold a
+  request until the network returns — offline, a request fails at once. Nothing is sent while the
+  application is in the background, and no background task is scheduled for it; a request in flight
+  when the application leaves the foreground ends as the platform lets it, and its answer applies.
+- **No redirect is followed.** A redirect would carry the fan's session to another address; it is
+  read as the table below says.
+
+The request, to the API of § 3.1:
+
+```http
+POST {apiBase}/sdk/activities
+Authorization: Bearer <the owner's embed session>
+Content-Type: application/json
+
+{"id": "3f0c8a52-9d1e-4c7b-a1f2-6e0b9c4d2a17", "type": "article_read", "metadata": {"articleId": "a-123"}, "occurredAt": "2026-11-25T14:03:12.418Z"}
+```
+
+`occurredAt` is ISO 8601 in UTC, with milliseconds. A request left 15 seconds without an answer
+counts as no answer.
+
+**The answer.** A recorded activity is answered `{"id": "3f0c8a52-…", "stars": 1, "reason": null}`:
+`id` is the identifier sent, `stars` an integer of 0 or more, `reason` a string, or `null` — absent
+counts as `null` — naming why when `stars` is `0`. The status is `201` the first time the server
+records the identifier, and `200` for any later request carrying it, whatever type and metadata that
+request holds: **sending an activity again is safe**, the server credits an identifier once and
+answers with the result of the first time. A refusal is a `4xx` whose body is the API's JSON error —
+an object with a numeric `statusCode`, and a `code` string when the refusal names one. Every answer
+falls in exactly one row:
+
+| Answer | Row | The activity | Reported to the host |
+|---|---|---|---|
+| `200` or `201` reading as above, `stars` of 1 or more | **credited** | leaves the queue | nothing |
+| `200` or `201` reading as above, `stars` at `0` | **credited 0** | leaves the queue | `activityNotCredited` with the answer's `reason` when it is `type_cap_reached`, `sdk_cap_reached` or `no_current_season`; any other `reason`, or none, as `rejected` with that value as `code` (`null` when none) |
+| `401` | **session expired** | stays | nothing. The attempt ends and asks for a renewal (§ 2.6.3) — none for a `401` that follows one (above); a renewal refused revokes the fan, which erases the queue (§ 14.2) |
+| `429` | **rate limited** | stays | nothing. The attempt ends; the timer sets the pace (above) |
+| any `5xx` | **server error** | stays | nothing. The attempt ends; the timer sets the pace (above) |
+| none — offline, no answer within 15 seconds; a `408`; a `404` or a `405`, which an API without this route answers; any other `4xx` whose body is not the API's JSON error, such as a proxy's page; a `200` or `201` that does not read as above, or whose `id` is not the one sent; any other status | **network error** | stays | nothing. The attempt ends and the timer takes over. No verdict of Fastory reached the device, so nothing is lost: a replay of an activity already recorded is answered as the first time |
+| any other `4xx` whose body is the API's JSON error | **refused** | leaves the queue | `activityNotCredited`, `rejected`, carrying the error's `code` when it names one |
+
+**What the route guarantees**, so that the table above holds on every platform:
+
+- the fan and the workspace come from the embed session, never from the body, and `401` answers only
+  a session missing, invalid or expired;
+- its rate limit counts per fan, never per address — the fans of one stadium share one — and lets a
+  full queue of 100 be sent in one go;
+- it accepts what any SDK accepts: the same rule on `type`, the same canonical measure of `metadata`,
+  never a refusal for `occurredAt`, which it stores as declared and never uses for a cap, and no
+  refusal for a field of the body it does not know;
+- it credits a fan who has no fanzone profile yet, as a delegated fan does not until they earn
+  something (§ 2.6.2);
+- it answers a refusal only with a status other than `404` and `405`;
+- it credits an identifier once, as above. A request carrying an identifier already recorded still
+  passes every check a first request passes before its first answer is returned: if the workspace
+  turned its gamification off in between, it is refused, and the device reports as `rejected` an
+  activity the server credited the first time.
+
+**What the server credits is its own, and the SDK applies none of it.** The caps may change without
+a new SDK version. An activity earns 1 star, and per UTC day a fan is
+credited at most 10 activities of one type — counted over every source, the activities the host's
+own backend declares through the API included — and at most 10 activities sent by the SDK, all types
+together. Past either cap the activity is still recorded, with 0 stars and the cap's `reason`; when
+several hold, `no_current_season` is the one reported, then the type's cap, then the SDK's. **The
+day counted is the day the server receives the activity, not its `occurredAt`**: an activity declared
+offline late one evening and sent the next morning counts on the next day.
+
+### 14.4 `activityNotCredited`
+
+```json
+{"type": "activityNotCredited", "activityType": "article_read", "metadata": {"articleId": "a-123"}, "reason": "type_cap_reached", "code": null}
+```
+
+- Emitted **at most once per activity**, when it leaves the queue without a star — once that removal
+  is stored (§ 14.2). Never for an activity credited, never for one still in the queue, and never for
+  the activities § 14.2 erases.
+- `activityType` and `metadata` are the activity's, as the queue holds them, so the host can tell
+  which of its declarations the event concerns: the call's arguments, after a round trip through
+  JSON when the activity was read back from storage — key order and number types may differ from
+  what the host passed. The identifier stays the SDK's. `code` is `null` for every reason but
+  `rejected`.
+- Delivered on the main thread like every event (§ 2.7). It carries no ordering guarantee of its own,
+  and MUST NOT displace, delay or replace any event of § 5.3.
+
+Its reasons are a closed list:
+
+| `reason` | Decided by | Meaning |
+|---|---|---|
+| `type_cap_reached` | the server — recorded, 0 stars | The fan reached today's cap for this type |
+| `sdk_cap_reached` | the server — recorded, 0 stars | The fan reached today's cap on activities sent by the SDK, all types together |
+| `no_current_season` | the server — recorded, 0 stars | The workspace has no season in progress to credit |
+| `rejected` | the server — refused | The server refused the activity for good; `code` carries the API's code when it named one |
+| `queue_full` | the device — never sent | It was the oldest activity not in flight of a full queue when another was accepted |
+| `expired` | the device — never sent | It waited more than 7 days without being sent |
+
+A reason is final for its activity: the same declaration made again is a new activity, with an
+identifier of its own, judged on its own.

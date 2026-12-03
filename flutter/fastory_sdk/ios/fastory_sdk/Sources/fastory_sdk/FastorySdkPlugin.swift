@@ -42,6 +42,8 @@ public final class FastorySdkPlugin: NSObject, FlutterPlugin {
             setBridgeReply(call, result: result)
         case "setHostTokenProvider":
             setHostTokenProvider(call, result: result)
+        case "trackActivity":
+            trackActivity(call, result: result)
         default:
             result(FlutterMethodNotImplemented)
         }
@@ -84,6 +86,33 @@ public final class FastorySdkPlugin: NSObject, FlutterPlugin {
             }
         }
         result(nil)
+    }
+
+    /// Every refusal is the core's, in its order (SPEC § 14.1). A value the core cannot be handed as it
+    /// is — a type that is not a string, metadata that is not an object keyed by strings — is replaced
+    /// by one the core refuses at that same step, so a host driving the channel directly still hears
+    /// `not_configured` and `fan_not_identified` before anything about its arguments.
+    private func trackActivity(_ call: FlutterMethodCall, result: FlutterResult) {
+        // Keyed by anything: one key that is not a string must not lose the type beside it.
+        let arguments = call.arguments as? [AnyHashable: Any] ?? [:]
+        let type = arguments["type"] as? String ?? ""
+        let metadata = Self.activityMetadata(arguments["metadata"])
+        do {
+            try Fastory.trackActivity(type, metadata: metadata)
+            result(nil)
+        } catch let error as FastoryActivityError {
+            result(FlutterError(code: error.code, message: "trackActivity refused: \(error.code)", details: nil))
+        } catch {
+            // The core throws nothing but a `FastoryActivityError`; its signature is untyped all the same.
+            result(FlutterError(code: "\(error)", message: nil, details: nil))
+        }
+    }
+
+    /// Absent or null is the default empty object; anything that is not an object keyed by strings
+    /// becomes one the core refuses at the metadata step, a non-finite number.
+    private static func activityMetadata(_ raw: Any?) -> [String: Any] {
+        guard let raw, !(raw is NSNull) else { return [:] }
+        return raw as? [String: Any] ?? ["": Double.nan]
     }
 
     /// How long the SDK waits for a host's `requestHostToken` answer before treating it as "no token".
@@ -362,6 +391,32 @@ extension FastorySdkPlugin: FastoryEventsDelegate {
             "code": failure.code ?? NSNull(),
             "statusCode": failure.statusCode ?? NSNull(),
         ])
+    }
+
+    public func fastoryActivityNotCredited(_ notCredited: FastoryActivityNotCredited) {
+        emit([
+            "type": "activityNotCredited",
+            "activityType": notCredited.activityType,
+            "metadata": Self.channelValue(notCredited.metadata),
+            "reason": notCredited.reason.rawValue,
+            "code": notCredited.code ?? NSNull(),
+        ])
+    }
+
+    /// The metadata comes back from JSON, which reads an integer above `Int64.max` as an unsigned
+    /// 64-bit number, and the channel's writer carries that as a signed one, wrapped past zero. Dart
+    /// has no integer that large, so it crosses as a double, the value JSON gives every other platform.
+    private static func channelValue(_ value: Any) -> Any {
+        switch value {
+        case let number as NSNumber where String(cString: number.objCType) == "Q":
+            return number.uint64Value > UInt64(Int64.max) ? NSNumber(value: number.doubleValue) : number
+        case let dictionary as [String: Any]:
+            return dictionary.mapValues(channelValue)
+        case let array as [Any]:
+            return array.map(channelValue)
+        default:
+            return value
+        }
     }
 
     private func emit(_ event: [String: Any]) {

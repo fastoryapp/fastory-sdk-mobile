@@ -1,6 +1,6 @@
 name: fastory_sdk_example
 description: Demo app for the fastory_sdk plugin.
-version: 0.6.0
+version: 0.6.1
 publish_to: none
 
 environment:

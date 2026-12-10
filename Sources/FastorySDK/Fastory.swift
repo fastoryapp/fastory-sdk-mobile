@@ -71,10 +71,38 @@ public extension FastoryEventsDelegate {
 
 /// Hands the SDK a fresh host assertion when it needs to renew a delegated session. Registered with
 /// `Fastory.setHostTokenProvider`, called on a background turn, and answered through `completion` —
-/// with a new JWT, or `nil` when the host cannot supply one (the session then lapses to anonymous).
-/// Asynchronous on purpose: fetching a token may itself be a round trip, and blocking the SDK on it
-/// would violate § 2.7.
+/// with a new JWT, or `nil` when the host no longer signs the fan in (the session then lapses to
+/// anonymous). Asynchronous on purpose: fetching a token may itself be a round trip, and blocking the
+/// SDK on it would violate § 2.7. To tell the SDK the host cannot mint an assertion right now, without
+/// signing the fan out, register a `FastoryHostTokenResultProvider` instead.
 public typealias FastoryHostTokenProvider = (@escaping (String?) -> Void) -> Void
+
+/// What the host's provider answers when the SDK asks it for a fresh assertion (SPEC § 2.6.3).
+public enum FastoryHostTokenResult: Equatable, Sendable, CustomStringConvertible {
+    /// A fresh host JWT, which the SDK exchanges for a new session. A blank one reads as `refused`.
+    case token(String)
+    /// The host cannot mint an assertion right now — no network, its backend out of reach. The fan
+    /// stays identified, their activities stay queued, nothing is emitted, and the SDK asks again
+    /// later.
+    case unavailable
+    /// The host no longer signs this fan in. The SDK signs the fan out with `identityRevoked`
+    /// (`reason: expired`) and erases their activities.
+    case refused
+
+    /// The case's name only: a printed or logged answer never carries the host's JWT.
+    public var description: String {
+        switch self {
+        case .token: return "token"
+        case .unavailable: return "unavailable"
+        case .refused: return "refused"
+        }
+    }
+}
+
+/// Hands the SDK a fresh host assertion, or says why it cannot, when the SDK needs to renew a
+/// delegated session. Registered with `Fastory.setHostTokenResultProvider`, called on a background
+/// turn, and answered once through `completion`.
+public typealias FastoryHostTokenResultProvider = (@escaping (FastoryHostTokenResult) -> Void) -> Void
 
 public enum Fastory {
     /// Guards `config` and `identity` only. They are the two pieces of state written from a thread
@@ -94,8 +122,9 @@ public enum Fastory {
     /// ends late keeps a fan stored by a call made after it, and no other.
     private static var storedIdentityGeneration = 0
     /// The generation of the call whose erasure is still running and that signs the stored fan out —
-    /// a `logout()`, or an `identify` that replaces that fan —, nil with none: until it ends, that
-    /// fan is still stored, yet is already gone for any call made after it.
+    /// a `logout()`, an `identify` that replaces that fan, or a renewal that revokes them or signs
+    /// them out —, nil with none: until it ends, that fan is still stored, yet is already gone for
+    /// any call made after it.
     private static var storedSignOutGeneration: Int?
     /// The embed session the last `identify(.hostToken)` resolved, kept so the hub can mint a fresh
     /// single-use handoff from it at load time. Guarded like the two fields above, cleared whenever
@@ -105,8 +134,9 @@ public enum Fastory {
     /// The origin the delegated session is bound to. Renewal (`/embed/auth/refresh`) must present the
     /// same one, and it is not recoverable from the token, so it is kept beside it.
     private static var storedDelegatedOrigin: String?
-    /// Registered by `setHostTokenProvider`. Guarded because a host may set it from any thread (§ 2.7).
-    private static var storedHostTokenProvider: FastoryHostTokenProvider?
+    /// Registered by `setHostTokenProvider` or `setHostTokenResultProvider`, which share it. Guarded
+    /// because a host may set it from any thread (§ 2.7).
+    private static var storedHostTokenProvider: FastoryHostTokenResultProvider?
     /// A `fanId` fan's refresh token as last read or stored, with the Keychain account and the
     /// environment it belongs to — so letting it go erases and revokes the right one even once the
     /// configuration it was issued under has been replaced. A restored fan's token is held unread
@@ -307,12 +337,23 @@ public enum Fastory {
     private static var pageGeneration = 0
     /// The erasures `apply` started and that have not completed yet. Main-thread-only.
     private static var erasuresRunning = 0
+    /// Moved by every reset, so an erasure's bound or completion from before it counts nothing down
+    /// after it. Main-thread-only.
+    private static var erasureEpoch = 0
     /// A reload of the surface on screen decided while an erasure still ran, done once the last one
     /// ends: a page loaded inside an erasure's window would read the previous fan's cookies, or lose
     /// the new fan's to it (SPEC § 7). Main-thread-only.
     private static var reloadOwed = false
     /// The reloads `reloadIfOwed` has done, so an erasure can tell whether one ran while it ran.
     private static var identityReloads = 0
+    /// An erasure ended under a fan a renewal that gave way left in place: the page lost its web data,
+    /// and the reload waits for the next call that stores a fan. Main-thread-only.
+    private static var erasedUnderLeftoverFan = false
+    /// A revocation whose erasure is running. One a later call overtakes is still the SDK's own
+    /// (SPEC § 5.3): the host hears of it before anything that call lands, as on Android, where a
+    /// revocation lands at once. Main-thread-only.
+    private static var pendingRevocation: (revocation: FastoryIdentityRevocation, serial: Int)?
+    private static var revocationSerial = 0
     /// How long an erasure holds back the reload of the surface on screen. Past it, the erasure stops
     /// counting, so one that never completes cannot keep every later reload from happening; the
     /// transition it belongs to still lands only when it completes.
@@ -323,6 +364,22 @@ public enum Fastory {
     }
     static var eraseWebsiteData: ([URL], @escaping () -> Void) -> Void = {
         FastoryWebsiteDataEraser.erase(origins: $0, completion: $1)
+    }
+    /// Runs on the main thread as an `identify` answer is about to be stored. Seam for tests: a
+    /// replacing `configure(_:)` called on another thread at that moment.
+    static var answerWillLand: () -> Void = {}
+    /// What a debug build does when state only the main thread may touch is reached from another
+    /// thread. Seam for tests, which record it instead of trapping.
+    static var offMainThread: (StaticString) -> Void = { _ in
+        dispatchPrecondition(condition: .onQueue(.main))
+    }
+
+    private static func requireMainThread(_ function: StaticString = #function) {
+        #if DEBUG
+        if !Thread.isMainThread {
+            offMainThread(function)
+        }
+        #endif
     }
 
     /// The identity the SDK currently carries: `nil` until the first successful `identify` — or until
@@ -338,17 +395,49 @@ public enum Fastory {
     /// replacement invalidates without a second lock acquisition racing the first. A configuration
     /// that replaces another drops the identity in the same step: a reader on another thread that
     /// reads the configuration before the identity, and sees the new one, never sees the previous
-    /// one's fan beside it.
+    /// one's fan beside it. The generation moves in that same step, so an answer the replacement
+    /// supersedes, stored on the main thread, is either refused or dropped with the identity.
     private static func store(config: FastoryConfig) -> FastoryConfig? {
         stateLock.lock()
         defer { stateLock.unlock() }
         let previous = storedConfig
         storedConfig = config
         if previous != nil, previous != config {
+            storedSessionGeneration += 1
             storedIdentity = nil
             storedIdentityGeneration = storedSessionGeneration
         }
         return previous
+    }
+
+    /// Stores an answer's fan and its session in one locked section, unless a call made after the one
+    /// that started `generation` began: a replacing `configure(_:)` on another thread moves the
+    /// generation under the same lock, so an answer it superseded never lands after it. The standing
+    /// answer is set there too, so the `configure(_:)` revokes it whichever comes first. A renewal
+    /// keeps the generation the fan was identified under.
+    private static func storeAnswer(
+        _ resolved: FastoryResolvedIdentity,
+        session: FastoryDelegatedSession,
+        origin: String,
+        by generation: Int,
+        renewing: Bool
+    ) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard storedSessionGeneration == generation else { return false }
+        if !renewing {
+            storedIdentityGeneration = generation
+            if let signOut = storedSignOutGeneration, signOut <= generation {
+                storedSignOutGeneration = nil
+            }
+        } else if storedIdentity == nil {
+            storedIdentityGeneration = 0
+        }
+        storedIdentity = resolved
+        storedDelegatedSessionToken = session.token
+        storedDelegatedOrigin = origin
+        _ = FastoryBridgeResponder.setReply(for: .userToken, payload: ["token": session.token])
+        return true
     }
 
     /// `generation` is that of the call the identity comes from, when its answer may land after a
@@ -364,17 +453,6 @@ public enum Fastory {
         stateLock.unlock()
     }
 
-    /// A renewal refreshes the fan in force and identifies no one, so the identity keeps the
-    /// generation of the call that identified that fan, and a fan refilling an empty identity none.
-    private static func store(renewedIdentity identity: FastoryResolvedIdentity) {
-        stateLock.lock()
-        if storedIdentity == nil {
-            storedIdentityGeneration = 0
-        }
-        storedIdentity = identity
-        stateLock.unlock()
-    }
-
     /// The identity a call made now resolves from (SPEC § 2.6.1): the stored one, except a fan that a
     /// call still erasing — a `logout()`, or an `identify` replacing that fan — has signed out.
     private static var identityAfterSignOut: FastoryResolvedIdentity? {
@@ -386,9 +464,18 @@ public enum Fastory {
         return storedIdentity
     }
 
+    /// The generation stamped on the identity in force, which moves each time a call stores one.
+    private static var identityStamp: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return storedIdentityGeneration
+    }
+
+    /// Never lowers the mark: a renewal runs under the generation it started in, which a call still
+    /// erasing may have passed.
     private static func beginSignOut(_ generation: Int) {
         stateLock.lock()
-        storedSignOutGeneration = generation
+        storedSignOutGeneration = max(storedSignOutGeneration ?? generation, generation)
         stateLock.unlock()
     }
 
@@ -397,15 +484,29 @@ public enum Fastory {
     /// in which erasures end (SPEC § 2.6.1). A renewal keeps no fan.
     /// An `identify` a later call superseded ends its sign-out here too: it had already revoked the
     /// fan it was replacing, whose session and persisted identity are gone, so that fan does not stay.
-    private static func dropIdentity(unlessStoredAfter generation: Int) -> Bool {
+    /// No session outlives the fan it drops: one a renewal adopted again while the erasure ran goes in
+    /// the same locked section as the fan, then its standing answer, its persisted identity, its
+    /// refresh token and its armed renewal. Main-thread-only.
+    private static func dropIdentity(unlessStoredAfter generation: Int, config: FastoryConfig?) -> Bool {
         stateLock.lock()
-        defer { stateLock.unlock() }
         if storedSignOutGeneration == generation {
             storedSignOutGeneration = nil
         }
-        guard storedIdentityGeneration <= generation else { return false }
+        guard storedIdentityGeneration <= generation else {
+            stateLock.unlock()
+            return false
+        }
         storedIdentity = nil
         storedIdentityGeneration = generation
+        let readopted = storedDelegatedSessionToken != nil
+        storedDelegatedSessionToken = nil
+        storedDelegatedOrigin = nil
+        stateLock.unlock()
+        if readopted {
+            FastoryBridgeResponder.revokeAll()
+            clearDelegatedSession(config: config)
+            cancelRenewal()
+        }
         return true
     }
 
@@ -436,7 +537,7 @@ public enum Fastory {
         stateLock.unlock()
     }
 
-    static var hostTokenProvider: FastoryHostTokenProvider? {
+    static var hostTokenProvider: FastoryHostTokenResultProvider? {
         stateLock.lock()
         defer { stateLock.unlock() }
         return storedHostTokenProvider
@@ -521,8 +622,21 @@ public enum Fastory {
     /// must be renewed (SPEC § 2.6.3). Callable from any thread; `nil` clears it. A `hostToken` fan
     /// restored without a session is re-exchanged through it on the next main-thread turn, right after
     /// the registration; otherwise it is consulted the next time a session nears expiry or a refresh
-    /// is refused.
+    /// is refused. A `nil` answer signs the fan out. It replaces any provider registered with
+    /// `setHostTokenResultProvider`.
     public static func setHostTokenProvider(_ provider: FastoryHostTokenProvider?) {
+        setHostTokenResultProvider(provider.map { tokenProvider -> FastoryHostTokenResultProvider in
+            { completion in
+                tokenProvider { token in completion(token.map(FastoryHostTokenResult.token) ?? .refused) }
+            }
+        })
+    }
+
+    /// Registers the closure the SDK calls to obtain a fresh host assertion when a delegated session
+    /// must be renewed (SPEC § 2.6.3), answering a token, `unavailable` or `refused`. Callable from
+    /// any thread; `nil` clears it. It replaces any provider registered with `setHostTokenProvider`,
+    /// and is consulted at the same moments.
+    public static func setHostTokenResultProvider(_ provider: FastoryHostTokenResultProvider?) {
         stateLock.lock()
         storedHostTokenProvider = provider
         stateLock.unlock()
@@ -574,7 +688,6 @@ public enum Fastory {
         let previous = store(config: config)
         let replacesConfiguration = previous != nil && previous != config
         if replacesConfiguration {
-            advanceSessionGeneration()
             FastoryBridgeResponder.revokeAll()
             // The session was minted against the previous environment and workspace, so it must not
             // survive into the next one — same reason the standing answer it fed is revoked here.
@@ -1010,8 +1123,10 @@ public enum Fastory {
             beginSignOut(generation)
         }
         apply(transition, config: config) {
+            // First, so a delegate that calls back into the SDK from it supersedes this landing.
+            announceOvertakenRevocation()
             guard !isSuperseded(generation) else {
-                landSuperseded(generation, activities: activities, fanBefore: fanBefore)
+                landSuperseded(generation, activities: activities, fanBefore: fanBefore, config: config)
                 completion?(.success(resolved))
                 return
             }
@@ -1199,12 +1314,19 @@ public enum Fastory {
         // `apply` revokes the previous fan's standing answer when the fan changed; the fresh token is
         // set right after, so a different fan is revoke-then-populate and the same fan is a refresh.
         apply(transition, config: config) {
+            // First, so a delegate that calls back into the SDK from it supersedes this landing.
+            announceOvertakenRevocation()
             guard !isSuperseded(generation) else {
-                landSuperseded(generation, activities: activities, fanBefore: fanBefore)
+                landSuperseded(generation, activities: activities, fanBefore: fanBefore, config: config)
                 completion?(.success(resolved))
                 return
             }
-            store(identity: resolved, by: generation)
+            answerWillLand()
+            guard storeAnswer(resolved, session: session, origin: origin, by: generation, renewing: false) else {
+                landSuperseded(generation, activities: activities, fanBefore: fanBefore, config: config)
+                completion?(.success(resolved))
+                return
+            }
             adoptDelegatedSession(session, origin: origin, config: config)
             FastoryActivities.transitionLanded(activities)
             // A fresh session stands behind the answer whether or not the fan changed, so a live game
@@ -1225,18 +1347,15 @@ public enum Fastory {
         generation != sessionGeneration
     }
 
-    /// Records a freshly minted delegated session and everything that hangs off it: the token the
-    /// hub hands off and the games read over the bridge, the identity kept across launches, a `fanId`
-    /// fan's refresh token, and the renewal armed to fire before it expires. The one place all five are
-    /// set, so a renewal and a first resolution leave the SDK in the same state.
+    /// Records what hangs off a delegated session `storeAnswer` has just stored with its fan: the
+    /// identity kept across launches, a `fanId` fan's refresh token, and the renewal armed to fire
+    /// before it expires. A renewal and a first resolution both go through the two, so they leave the
+    /// SDK in the same state.
     private static func adoptDelegatedSession(
         _ session: FastoryDelegatedSession,
         origin: String,
         config: FastoryConfig
     ) {
-        store(delegatedSessionToken: session.token)
-        store(delegatedOrigin: origin)
-        FastoryBridgeResponder.setReply(for: .userToken, payload: ["token": session.token])
         if let resolved = identity {
             FastoryIdentityPersistence.save(resolved, config: config)
         }
@@ -1310,7 +1429,7 @@ public enum Fastory {
         }
         apply(transition, config: config) {
             guard !isSuperseded(generation) else {
-                landSuperseded(generation, activities: activities, fanBefore: fanBefore)
+                landSuperseded(generation, activities: activities, fanBefore: fanBefore, config: config)
                 completion?(.failure(error))
                 return
             }
@@ -1329,10 +1448,7 @@ public enum Fastory {
     /// the middle of a game or a purchase. A functional lead time, not a performance budget.
     private static let renewalLeadTime: TimeInterval = 120
 
-    /// How long to wait before retrying a renewal that failed on the network (not a refusal). A fixed
-    /// backoff rather than `exp`-based, so a lost connection retries steadily instead of spinning on an
-    /// already-expired token.
-    private static let renewalRetryDelay: TimeInterval = 30
+    private static var renewalFailuresInARow = 0
 
     /// The armed renewal. Main-thread-only by construction, like the warm-hub state — it is set and
     /// cancelled from `configure`'s hop, the identity transitions, and the timer's own fire.
@@ -1345,10 +1461,13 @@ public enum Fastory {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    static var renewalJitterUnit: () -> Double = { Double.random(in: 0...1) }
+
     /// Arms renewal to fire `renewalLeadTime` before the session's `exp`, and re-arms a foreground
     /// check so a session that expired while the app was backgrounded is caught on return. A token
     /// with no readable `exp` is treated as due now rather than trusted for an unknown lifetime.
     private static func armDelegatedRenewal(for token: String) {
+        resetRenewalBackoff()
         renewalWorkItem?.cancel()
         let expiry = FastoryDelegatedSessionClient.expiry(of: token) ?? Date()
         let delay = max(0, expiry.addingTimeInterval(-renewalLeadTime).timeIntervalSinceNow)
@@ -1358,15 +1477,26 @@ public enum Fastory {
         observeForegroundForRenewalOnce()
     }
 
-    /// Re-arms a renewal after `renewalRetryDelay` when the last attempt failed on the network. A
-    /// stale retry is harmless — `renewDelegatedSessionNow` no-ops once the session is gone — and it
+    /// Re-arms a renewal when the last attempt reached no verdict, on the delay `FastoryRenewalBackoff`
+    /// draws for the failures in a row (SPEC § 2.6.3).
+    /// A stale retry is harmless — `renewDelegatedSessionNow` no-ops once the session is gone — and it
     /// is cancelled with any other by `cancelRenewal`.
-    private static func armDelegatedRenewalRetry() {
+    private static func armDelegatedRenewalRetry(retryAfter: TimeInterval? = nil) {
+        renewalFailuresInARow += 1
+        let delay = FastoryRenewalBackoff.delay(
+            failuresInARow: renewalFailuresInARow,
+            retryAfter: retryAfter,
+            unit: renewalJitterUnit()
+        )
         renewalWorkItem?.cancel()
         let work = DispatchWorkItem { renewDelegatedSessionNow() }
         renewalWorkItem = work
-        renewalSchedule(renewalRetryDelay, work)
+        renewalSchedule(delay, work)
         observeForegroundForRenewalOnce()
+    }
+
+    private static func resetRenewalBackoff() {
+        renewalFailuresInARow = 0
     }
 
     private static func observeForegroundForRenewalOnce() {
@@ -1388,9 +1518,11 @@ public enum Fastory {
 
     /// Renews the current delegated session (SPEC § 2.6.3). Tries the cheap path first —
     /// `/embed/auth/refresh`, involving no one — and falls back to the mode's own credential only when
-    /// the refresh is refused or there is no session to refresh: the stored refresh token for a `fanId`
+    /// the refresh fails or there is no session to refresh: the stored refresh token for a `fanId`
     /// fan, a fresh host assertion from the provider for a `hostToken` one — never the provider for a
-    /// `fanId` fan. Callable from the armed timer, the foreground observer, the launch, or a test.
+    /// `fanId` fan. A refresh that reached no verdict for a `hostToken` fan with no provider has no
+    /// credential to fall back to and refused nothing: the fan is kept and the retry armed.
+    /// Callable from the armed timer, the foreground observer, the launch, or a test.
     ///
     /// One renewal at a time: a call made while one is in flight waits for it, since rotation admits a
     /// single successor and a second presentation would read as a replay.
@@ -1425,12 +1557,12 @@ public enum Fastory {
                 sessionToken: token,
                 origin: origin,
                 environment: config.environment
-            ) { result, status in
+            ) { result, status, retryAfter in
                 guard renewalStillCurrent(generation) else { return }
                 if case .failure = result, renewalAskedByActivities, RenewalAnswer.serverPaced(status) {
                     // A busy server takes no second renewal request from the queue (SPEC § 14.3).
                     activityRenewalPaced = true
-                    keepTheLifecyclesRetry()
+                    keepTheLifecyclesRetry(retryAfter: retryAfter)
                     finishRenewal()
                     return
                 }
@@ -1446,8 +1578,16 @@ public enum Fastory {
                     armDelegatedRenewal(for: renewed)
                     FastoryActivities.sessionBecameAvailable()
                     finishRenewal()
-                case .failure:
-                    renewThroughModeCredential(config: config, generation: generation)
+                case .failure(let error):
+                    let nothingElseRenews = identity?.mode != .fanId && hostTokenProvider == nil
+                    if nothingElseRenews, case .transient = RenewalAnswer(.failure(error), status: status) {
+                        finishReexchange(
+                            .transient, status: status, retryAfter: retryAfter,
+                            mode: .hostToken, origin: nil, config: config, generation: generation
+                        )
+                    } else {
+                        renewThroughModeCredential(config: config, generation: generation)
+                    }
                 }
             }
             return
@@ -1515,7 +1655,7 @@ public enum Fastory {
             publishableKey: publishableKey,
             applicationId: applicationId,
             environment: config.environment
-        ) { result, status in
+        ) { result, status, retryAfter in
             let answer: RenewalAnswer
             switch result {
             case .renewed(let session):
@@ -1525,29 +1665,57 @@ public enum Fastory {
             case .failed(.refused(let reason, let code)):
                 answer = .refused(FastoryIdentityRevocation(reason: reason, code: code))
             }
-            finishReexchange(answer, status: status, mode: .fanId, origin: origin, config: config, generation: generation)
+            finishReexchange(
+                answer, status: status, retryAfter: retryAfter, mode: .fanId, origin: origin, config: config, generation: generation
+            )
         }
     }
 
     /// The refresh was refused, or there is no session to refresh, so the session itself is no longer
     /// renewable. Ask the host for a fresh assertion and re-exchange it (fixture: refresh_refused). No
-    /// provider, or a provider that hands back nothing, means the session simply lapses — revoked with
-    /// `reason: expired`.
+    /// provider, or a provider that refuses or hands back a blank token, means the session simply
+    /// lapses — revoked with `reason: expired`. A provider that cannot answer right now refused
+    /// nothing. Only its first answer counts.
     private static func reexchangeThroughProvider(config: FastoryConfig, generation: Int) {
         let lapsed = RenewalAnswer.refused(FastoryIdentityRevocation(reason: .expired))
         guard let provider = hostTokenProvider else {
             finishReexchange(lapsed, status: nil, mode: .hostToken, origin: nil, config: config, generation: generation)
             return
         }
-        provider { freshToken in
+        var answered = false
+        provider { answer in
             onMain {
-                guard let jwt = freshToken?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !jwt.isEmpty else {
+                guard !answered else { return }
+                answered = true
+                let jwt: String
+                switch answer {
+                case .unavailable:
+                    finishReexchange(.transient, status: nil, mode: .hostToken, origin: nil, config: config, generation: generation)
+                    return
+                case .refused:
+                    finishReexchange(lapsed, status: nil, mode: .hostToken, origin: nil, config: config, generation: generation)
+                    return
+                case .token(let freshToken):
+                    jwt = freshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                guard !jwt.isEmpty else {
                     finishReexchange(lapsed, status: nil, mode: .hostToken, origin: nil, config: config, generation: generation)
                     return
                 }
+                FastoryWorkspaceResolver.shared.rearmAfterNoVerdict()
                 FastoryWorkspaceResolver.shared.whenResolved(config: config) { result in
                     switch result {
+                    case .failure(let bootstrapError) where bootstrapError.reachedNoVerdict:
+                        finishReexchange(
+                            .transient,
+                            status: bootstrapError.httpStatus, retryAfter: bootstrapError.retryAfter,
+                            mode: .hostToken, origin: nil, config: config, generation: generation
+                        )
+                    case .failure(let bootstrapError) where bootstrapError.forbidsRetry || bootstrapError.httpStatus == 429:
+                        finishReexchange(
+                            .withheld,
+                            status: nil, mode: .hostToken, origin: nil, config: config, generation: generation
+                        )
                     case .failure(let bootstrapError):
                         finishReexchange(
                             RenewalAnswer(.failure(FastoryIdentityExchangeClassifier.error(from: bootstrapError))),
@@ -1560,10 +1728,11 @@ public enum Fastory {
                             workspaceId: workspace.id,
                             origin: origin,
                             environment: config.environment
-                        ) { exchange, status in
+                        ) { exchange, status, retryAfter in
                             finishReexchange(
-                                RenewalAnswer(exchange),
-                                status: status, mode: .hostToken, origin: origin, config: config, generation: generation
+                                RenewalAnswer(exchange, status: status),
+                                status: status, retryAfter: retryAfter,
+                                mode: .hostToken, origin: origin, config: config, generation: generation
                             )
                         }
                     }
@@ -1578,6 +1747,7 @@ public enum Fastory {
         case refused(FastoryIdentityRevocation)
         /// No verdict was reached: nothing was refused.
         case transient
+        case withheld
 
         /// A 429 or a 5xx: the server asked for time rather than refusing anything.
         static func serverPaced(_ status: Int?) -> Bool {
@@ -1585,13 +1755,13 @@ public enum Fastory {
             return status == 429 || (500...599).contains(status)
         }
 
-        /// A re-exchange refused by the API is a refusal; anything else it failed on reached no
-        /// verdict.
-        init(_ exchange: Result<FastoryDelegatedSession, FastoryIdentifyError>) {
+        /// A re-exchange refused by the API is a refusal. One answered `429` or `5xx` reached no
+        /// verdict, like anything else it failed on, as a refresh grant's answer (SPEC § 2.6.3).
+        init(_ exchange: Result<FastoryDelegatedSession, FastoryIdentifyError>, status: Int? = nil) {
             switch exchange {
             case .success(let session):
                 self = .renewed(session)
-            case .failure(.rejected(let code)):
+            case .failure(.rejected(let code)) where !Self.serverPaced(status):
                 self = .refused(FastoryIdentityRevocation(reason: .rejected, code: code))
             case .failure:
                 self = .transient
@@ -1607,6 +1777,7 @@ public enum Fastory {
     private static func finishReexchange(
         _ answer: RenewalAnswer,
         status: Int?,
+        retryAfter: TimeInterval? = nil,
         mode: FastoryIdentityMode,
         origin: String?,
         config: FastoryConfig,
@@ -1620,7 +1791,7 @@ public enum Fastory {
         if RenewalAnswer.serverPaced(status) {
             activityRenewalPaced = true
             if renewalAskedByActivities {
-                keepTheLifecyclesRetry()
+                keepTheLifecyclesRetry(retryAfter: retryAfter)
                 finishRenewal()
                 return
             }
@@ -1633,11 +1804,14 @@ public enum Fastory {
             let activities = FastoryActivities.renewalResolved(resolved, config: config)
             landActivitiesIfConfiguredAway(activities, generation: generation)
             apply(transition, config: config) {
-                guard renewalStillCurrent(generation) else {
+                // First, so a delegate that calls back into the SDK from it supersedes this landing.
+                announceOvertakenRevocation()
+                guard renewalStillCurrent(generation),
+                      storeAnswer(resolved, session: session, origin: origin ?? "", by: generation, renewing: true)
+                else {
                     landActivitiesIfTheFanMoved(activities, generation: generation)
                     return
                 }
-                store(renewedIdentity: resolved)
                 adoptDelegatedSession(session, origin: origin ?? "", config: config)
                 FastoryActivities.transitionLanded(activities)
                 // A renewal through the credential is a fresh session whether or not the fan changed,
@@ -1654,7 +1828,9 @@ public enum Fastory {
             // A failure that refused nothing keeps the identity and re-arms a bounded retry rather than
             // signing a fan out over a lost connection — the armed timer that fired this renewal is
             // spent, so without this the session would stay identified but never renew again.
-            armDelegatedRenewalRetry()
+            armDelegatedRenewalRetry(retryAfter: retryAfter)
+            finishRenewal()
+        case .withheld:
             finishRenewal()
         }
     }
@@ -1674,13 +1850,42 @@ public enum Fastory {
         let revoked = FastoryActivityOwner(identity: identity, config: config)
         let activities = FastoryActivities.renewalErased()
         landActivitiesIfConfiguredAway(activities, generation: generation)
+        // Android lands a revocation at once, unless a call still erasing here has already signed
+        // the fan out: there, it would have landed first and the answer been dropped on arrival.
+        let announceable = identityAfterSignOut != nil
+        let stampAtArrival = identityStamp
+        // The fan is gone for any call made from now on, so the same fan identified again is
+        // announced (SPEC § 2.6.1).
+        if transition.erasesStorage {
+            beginSignOut(generation)
+        }
+        let flushed = pendingRevocation != nil
+        announceOvertakenRevocation()
+        revocationSerial += 1
+        let serial = revocationSerial
+        if announceable {
+            pendingRevocation = (revocation, serial)
+        }
         // `apply`'s erasure is asynchronous, so the identity is only actually cleared and the event
         // only fired inside `then` — completing before that would report a revocation that has not
         // happened yet.
         apply(transition, config: config) {
+            let stillPending = pendingRevocation?.serial == serial
             guard renewalStillCurrent(generation) else {
+                announceOvertakenRevocation()
                 landActivitiesIfTheFanMoved(activities, generation: generation)
                 return
+            }
+            // A call of the renewal's own generation stored the identity while this erasure ran: it
+            // came after the revocation, as on Android, and the revocation gives way to it.
+            guard identityStamp == stampAtArrival else {
+                announceOvertakenRevocation()
+                landActivitiesIfTheFanMoved(activities, generation: generation)
+                finishRenewal()
+                return
+            }
+            if stillPending {
+                pendingRevocation = nil
             }
             store(identity: nil)
             FastoryActivities.transitionLanded(activities)
@@ -1688,7 +1893,11 @@ public enum Fastory {
             // The standing answer was revoked, so a live game must re-ask and get `unavailable`,
             // which is how it learns the fan is gone (SPEC § 13.9).
             FastorySessionPush.broadcast()
-            eventsDelegate?.fastoryIdentityRevoked(revocation)
+            // Announced already if a later call's landing came first; one found erasing is told
+            // only if nothing was told at its arrival.
+            if stillPending || (!announceable && !flushed) {
+                eventsDelegate?.fastoryIdentityRevoked(revocation)
+            }
             finishRenewal()
         }
     }
@@ -1700,7 +1909,11 @@ public enum Fastory {
         let signedOut = FastoryActivityOwner(identity: identity, config: config)
         let activities = FastoryActivities.renewalErased()
         landActivitiesIfConfiguredAway(activities, generation: generation)
-        apply(FastoryIdentityRules.logout(from: identity), config: config) {
+        let transition = FastoryIdentityRules.logout(from: identity)
+        if transition.erasesStorage {
+            beginSignOut(generation)
+        }
+        apply(transition, config: config) {
             guard renewalStillCurrent(generation) else {
                 landActivitiesIfTheFanMoved(activities, generation: generation)
                 return
@@ -1770,9 +1983,9 @@ public enum Fastory {
 
     /// A renewal the activities' pace holds back arms no retry of its own; a lifecycle renewal that
     /// joined it meanwhile gets one, and runs later under its own reading.
-    private static func keepTheLifecyclesRetry() {
+    private static func keepTheLifecyclesRetry(retryAfter: TimeInterval? = nil) {
         if renewalJoinedByLifecycle {
-            armDelegatedRenewalRetry()
+            armDelegatedRenewalRetry(retryAfter: retryAfter)
         }
     }
 
@@ -1832,6 +2045,16 @@ public enum Fastory {
     private static func landActivitiesIfConfiguredAway(_ activities: Int, generation: Int) {
         guard generation != sessionGeneration else { return }
         FastoryActivities.transitionLanded(activities)
+    }
+
+    /// Tells the host of a revocation still erasing, once: as a later call starts to land, as another
+    /// revocation arrives, or when its own erasure ends having given way. A landing announces it first,
+    /// then checks whether it is still current, so a delegate calling back into the SDK from it
+    /// supersedes that landing.
+    private static func announceOvertakenRevocation() {
+        guard let pending = pendingRevocation else { return }
+        pendingRevocation = nil
+        eventsDelegate?.fastoryIdentityRevoked(pending.revocation)
     }
 
     private static func releaseRenewalWaiters() {
@@ -1926,6 +2149,7 @@ public enum Fastory {
     private static func cancelRenewal() {
         renewalWorkItem?.cancel()
         renewalWorkItem = nil
+        resetRenewalBackoff()
     }
 
     /// Signs the fan out of Fastory only — the host application's own session is never touched
@@ -1949,10 +2173,10 @@ public enum Fastory {
         apply(transition, config: config) {
             // An `identify` called after this logout may store its fan before the erasure ends; that
             // fan stays. A login still open has stored nothing, so it does not keep the previous one.
-            let kept = !dropIdentity(unlessStoredAfter: generation)
+            let kept = !dropIdentity(unlessStoredAfter: generation, config: config)
             FastoryActivities.transitionLanded(activities)
             // The same fan identified again while the erasure ran: the page on screen lost the web data
-            // it was loaded with, and `apply` reloads only on a change of fan.
+            // it was loaded with.
             if kept, transition.erasesStorage, let fanBefore, identity?.fanId == fanBefore {
                 reloadOwed = true
             }
@@ -1964,7 +2188,7 @@ public enum Fastory {
         endLaunchWait()
     }
 
-    private static func apply(
+    static func apply(
         _ transition: FastoryIdentityTransition,
         config: FastoryConfig?,
         then: @escaping () -> Void
@@ -1980,12 +2204,16 @@ public enum Fastory {
         // the session the hub hands off. Reloading inside the erasure's window would load the
         // previous fan's cookies, or have the erasure remove the new fan's (SPEC § 7).
         let fanBefore = identity?.fanId
-        let settle = {
+        let stampBefore = identityStamp
+        // A fan counts as staying only once this call or a later one stored it: a renewal that gave
+        // way leaves the fan it revoked in place until the later call's answer lands, and the reload
+        // waits for that answer.
+        let settle = { (erased: Bool) in
             then()
-            reloadPresentedHubIfTheFanChanged(from: fanBefore)
+            reloadPresentedSurface(from: fanBefore, erased: erased, stored: identityStamp != stampBefore)
         }
         guard transition.erasesStorage, let config else {
-            settle()
+            settle(false)
             return
         }
         identityGeneration += 1
@@ -1995,14 +2223,17 @@ public enum Fastory {
         discardWarmPages()
         // Counted once, by whichever ends it first, the erasure's completion or its bound; both run
         // on the main queue.
+        requireMainThread()
+        let epoch = erasureEpoch
         var counted = true
         let stopCounting = {
-            guard counted else { return }
+            guard counted, epoch == erasureEpoch else { return }
             counted = false
             erasuresRunning -= 1
         }
         var reloadsAtBound: Int?
         let bound = DispatchWorkItem {
+            guard epoch == erasureEpoch else { return }
             reloadsAtBound = identityReloads
             stopCounting()
             reloadIfOwed()
@@ -2020,28 +2251,36 @@ public enum Fastory {
             if let reloadsAtBound, reloadsAtBound != identityReloads {
                 reloadOwed = true
             }
-            settle()
+            settle(true)
         }
     }
 
     /// The surface on screen, hub or panel, follows the identified fan (SPEC § 2.6.1, § 7): it
-    /// reloads when the transition changed *which* fan is identified, and only then — the hub
-    /// through the session handoff `resolveHub` mints, the panel on the address it was opened at,
+    /// reloads when the transition changed *which* fan is identified, or when its erasure removed the
+    /// web data of a fan still identified once it ends, whatever the mode — the same fan reached in
+    /// another mode, or identified again while a sign-out or a revocation erased — and only then: the
+    /// hub through the session handoff `resolveHub` mints, the panel on the address it was opened at,
     /// whose page asks the bridge for the session again. Anonymous and not identified both carry no
     /// `fanId`, so moving between them reloads nothing, and neither does the same fan identified
-    /// again or renewed. A game learns the change from the session-change signal.
-    /// A reload decided while another erasure still runs waits for it, and the surface reloads once,
-    /// when the last erasure ends.
-    private static func reloadPresentedHubIfTheFanChanged(from fanBefore: String?) {
-        if identity?.fanId != fanBefore {
+    /// again in the same mode or renewed, which erase nothing. A game learns the change from the
+    /// session-change signal. A reload decided while another erasure still runs waits for it, and
+    /// the surface reloads once, when the last erasure ends.
+    private static func reloadPresentedSurface(from fanBefore: String?, erased: Bool, stored: Bool) {
+        let fanStays = identity?.fanId != nil
+        if erased, fanStays, !stored {
+            erasedUnderLeftoverFan = true
+        }
+        if identity?.fanId != fanBefore || ((erased || erasedUnderLeftoverFan) && fanStays && stored) {
             reloadOwed = true
         }
         reloadIfOwed()
     }
 
-    private static func reloadIfOwed() {
+    static func reloadIfOwed() {
+        requireMainThread()
         guard reloadOwed, erasuresRunning == 0 else { return }
         reloadOwed = false
+        erasedUnderLeftoverFan = false
         guard let surface = presentedSurface else { return }
         identityReloads += 1
         surface.reloadAfterIdentityChange()
@@ -2051,16 +2290,17 @@ public enum Fastory {
     /// and announces nothing (SPEC § 2.6.1), and closes its own window over the calls made meanwhile.
     /// The fan it was replacing lost its session as the answer arrived, so it goes too, as after a
     /// `logout()` — unless a later call stored it again. That fan kept, the erasure still removed the
-    /// web data the page on screen was loaded with, and `apply` sees no change of fan, so the surface
-    /// reloads once the last erasure ends (SPEC § 7).
+    /// web data the page on screen was loaded with, so the surface reloads once the last erasure ends
+    /// (SPEC § 7).
     private static func landSuperseded(
         _ generation: Int,
         activities: Int,
-        fanBefore: String?
+        fanBefore: String?,
+        config: FastoryConfig
     ) {
         // Dropped before the window closes, as `logout()` does: closing it runs the calls queued
         // meanwhile, which must not ask a session for the fan going away.
-        let dropped = dropIdentity(unlessStoredAfter: generation)
+        let dropped = dropIdentity(unlessStoredAfter: generation, config: config)
         FastoryActivities.transitionLanded(activities)
         if dropped {
             // The standing answer went as the answer arrived: a live game re-asks (SPEC § 13.9).
@@ -2546,6 +2786,7 @@ public enum Fastory {
         renewalOwedToLifecycle = false
         renewalJoinedByLifecycle = false
         renewalWaiters.removeAll()
+        pendingRevocation = nil
         launchBound?.cancel()
         launchBound = nil
         launchHubWaiters.removeAll()
@@ -2569,6 +2810,7 @@ public enum Fastory {
         renewalSchedule = { delay, work in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
+        renewalJitterUnit = { 0 }
         FastoryIdentityPersistence.store = UserDefaults(suiteName: "com.fastory.sdk.tests")
             ?? .standard
         FastoryIdentityPersistence.purge()
@@ -2592,9 +2834,11 @@ public enum Fastory {
         }
         FastoryWorkspaceResolver.shared.applicationId = { Bundle.main.bundleIdentifier }
         identityGeneration = 0
+        erasureEpoch += 1
         erasuresRunning = 0
         reloadOwed = false
         identityReloads = 0
+        erasedUnderLeftoverFan = false
         // A no-op, like the erase below: a bound left armed by a case would fire into a later one.
         erasureBoundSchedule = { _, _ in }
         pageGeneration = 0
@@ -2602,6 +2846,8 @@ public enum Fastory {
         // per-origin erase on the test host's data store takes seconds, long enough to time out a
         // case awaiting an identity transition. A case asserting erasure stubs its own recorder.
         eraseWebsiteData = { _, done in done() }
+        answerWillLand = {}
+        offMainThread = { _ in dispatchPrecondition(condition: .onQueue(.main)) }
         hostIsOnScreen = { UIApplication.shared.applicationState == .active }
         if let observer = didBecomeActiveObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -2622,5 +2868,36 @@ public enum Fastory {
             // Every resident WebView is one to give back when the system asks.
             discardWarmPages()
         }
+    }
+}
+
+/// The delays of a renewal retry (SPEC § 2.6.3): 30 seconds after the first attempt that reached no
+/// verdict, doubled after each one that follows, never above 5 minutes, drawn up to a fifth shorter so
+/// that devices behind one address do not come back at the same second. A `Retry-After` in seconds is
+/// a floor, read up to an hour and drawn up to a fifth longer for the same reason.
+enum FastoryRenewalBackoff {
+    static let firstDelay: TimeInterval = 30
+    static let maxDelay: TimeInterval = 300
+    static let maxRetryAfter: TimeInterval = 3_600
+    static let jitter: Double = 0.2
+
+    /// `unit` is drawn in `0...1`; 0 gives the delay itself, 1 the widest spread.
+    static func delay(failuresInARow: Int, retryAfter: TimeInterval?, unit: Double) -> TimeInterval {
+        let unit = min(max(unit, 0), 1)
+        var nominal = firstDelay
+        for _ in 1..<max(failuresInARow, 1) {
+            nominal = min(nominal * 2, maxDelay)
+        }
+        let drawn = nominal * (1 - jitter * unit)
+        guard let retryAfter else { return drawn }
+        return max(drawn, min(retryAfter, maxRetryAfter) * (1 + jitter * unit))
+    }
+
+    /// A `Retry-After` given in seconds. An HTTP date is not read: it would trust the device's clock.
+    static func seconds(retryAfter header: String?) -> TimeInterval? {
+        guard let text = header?.trimmingCharacters(in: .whitespaces), let seconds = Int(text), seconds >= 0 else {
+            return nil
+        }
+        return TimeInterval(seconds)
     }
 }

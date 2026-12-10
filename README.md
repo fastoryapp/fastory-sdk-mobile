@@ -1,7 +1,7 @@
 # Fastory Mobile SDK — Integration Guide
 
 Audience: host app engineering teams integrating the SDK.
-Scope: Fastory Mobile SDK v0.6.0 (ultra-light, WebView-based).
+Scope: Fastory Mobile SDK v0.6.1 (ultra-light, WebView-based).
 
 Three ways to consume it, same behavior and same version:
 
@@ -26,7 +26,7 @@ The SDK opens the Fastory games hub of your Fanzone inside your app, in five ste
 
 ```
 +---------------------------------------------------------------+
-|                        Your Flutter app                       |
+|                           Your app                            |
 |                                                               |
 |   footer tap --> Fastory.openGames()                          |
 |                        |                                      |
@@ -75,7 +75,7 @@ dependencies:
     git:
       url: https://github.com/fastoryapp/fastory-sdk-mobile
       path: flutter/fastory_sdk
-      ref: sdk-v0.6.0
+      ref: sdk-v0.6.1
 ```
 
 Then:
@@ -96,13 +96,23 @@ nothing to add for either:
 - **CocoaPods**, when Swift Package Manager is disabled: the plugin's podspec resolves as before,
   with the platform pinned in your `Podfile` — `platform :ios, '15.0'`.
 
+On Android, the plugin asks for one line in your app's Gradle build before it builds at all — see
+*Every channel* at the end of *Install*.
+
 ### Native iOS (Swift Package Manager)
 
-In Xcode: *File > Add Package Dependencies…*, enter `https://github.com/fastoryapp/fastory-sdk-mobile`, and pick **Up to Next Minor Version**. Or declare it in your own `Package.swift`:
+In Xcode: *File > Add Package Dependencies…*, enter `https://github.com/fastoryapp/fastory-sdk-mobile`, pick **Up to Next Minor Version**, and add the `FastorySDK` library to your app target. Or declare it in your own `Package.swift`, and name the product in the target that imports it:
 
 ```swift
+platforms: [.iOS(.v15)],
 dependencies: [
-    .package(url: "https://github.com/fastoryapp/fastory-sdk-mobile.git", .upToNextMinor(from: "0.6.0"))
+    .package(url: "https://github.com/fastoryapp/fastory-sdk-mobile.git", .upToNextMinor(from: "0.6.1"))
+],
+targets: [
+    .target(
+        name: "YourApp",
+        dependencies: [.product(name: "FastorySDK", package: "fastory-sdk-mobile")]
+    )
 ]
 ```
 
@@ -118,7 +128,7 @@ Add the library to your app module's `build.gradle.kts`, pinned to an exact vers
 
 ```kotlin
 dependencies {
-    implementation("io.fastory:fastory-sdk:0.6.0")
+    implementation("io.fastory:fastory-sdk:0.6.1")
 }
 ```
 
@@ -128,7 +138,9 @@ The library brings its own dependencies (see *What does the SDK add to app size?
 
 A Flutter app already embeds this library through the plugin: add one channel or the other, never both, or the build fails on duplicate classes.
 
-Beyond the minimum OS versions above (iOS deployment target 15.0 in your Podfile/Xcode project, `minSdkVersion 24` in your Android Gradle config), one native step is required, on Android: the `appAuthRedirectScheme` manifest placeholder, set to your application id. **Your Android build fails at manifest merge without it**, whether or not you ever call `fanId` — *Setting up `fanId`* below has the line, and the URL scheme iOS needs once you adopt that mode.
+### Every channel
+
+Beyond the minimum OS versions above (iOS deployment target 15.0 in your Podfile/Xcode project, `minSdkVersion 24` in your Android Gradle config), one native step is required, on Android: the `appAuthRedirectScheme` manifest placeholder, set to your application id in lowercase. **Your Android build fails at manifest merge without it**, whether or not you ever call `fanId` — *Setting up `fanId`* below has the line, and the URL scheme iOS needs once you adopt that mode.
 
 ## Upgrading from 0.5.0: names that were never part of the API
 
@@ -289,6 +301,8 @@ Public methods:
 | `Fastory.logout()` | Signs the fan out of Fastory and erases what the SDK stores for them. Never touches your own session. |
 | `Fastory.setBridgeReply(type, payload)` | Declares what the SDK answers when an embedded surface asks. See *Answering the web content* below. |
 | `Fastory.setHostTokenProvider(provider)` | Registers the closure the SDK calls back for a fresh host token when a delegated session needs renewing (since 0.5.0); `null` clears it. See *Identity* below. |
+| `Fastory.setHostTokenResultProvider(provider)` | The same, with a provider that answers a token, `unavailable` or `refused` (since 0.6.1); either registration replaces the other, and `null` clears it. See *Identity* below. |
+| `Fastory.trackActivity(type, {metadata})` | Declares an activity of the identified fan for Fastory to credit (since 0.6.0). Returns at once, network or not. See *Activities* below. |
 
 **When `configure()` refuses your configuration.** A configuration is refused locally, before any
 network call, when it supplies neither identifier or both, a blank `fanzoneSlug` or `hubTabSlug`, a
@@ -427,7 +441,7 @@ Four things to know, and the last one is the one that costs you a measurement if
   the preparation that makes the bare call instant — and that preparation happens only when
   `prewarm` names the panel (see above).
 
-Under the hood the plugin uses a `MethodChannel` named `fastory_sdk` (`configure`, `openGames`, `openMembership`, `close`, `identify`, `logout`, `setBridgeReply`, `setHostTokenProvider` — plus `requestHostToken` the other way, when the SDK asks your provider for a fresh token) and an `EventChannel` named `fastory_sdk/events`.
+Under the hood the plugin uses a `MethodChannel` named `fastory_sdk` (`configure`, `openGames`, `openMembership`, `close`, `identify`, `logout`, `setBridgeReply`, `setHostTokenProvider`, `trackActivity` — plus `requestHostToken` the other way, when the SDK asks your provider for a fresh token) and an `EventChannel` named `fastory_sdk/events`.
 
 ## Identity
 
@@ -470,25 +484,57 @@ its scheme is **your application id** (bundle identifier on iOS, package name on
 the SDK derives it, and the server refuses a code minted for any other app.
 
 **Android** — declare the placeholder in your app module's Gradle build (the build fails at manifest
-merge without it once the SDK is present, even if you never call `fanId`):
+merge without it once the SDK is present, even if you never call `fanId`). Derive it from each build
+variant's own application id, lowercased: the id a variant runs under includes its build type's
+`applicationIdSuffix`, which `applicationId` read inside `defaultConfig` does not, and the browser
+comes back on a lowercased scheme.
 
 ```kotlin
-// build.gradle.kts
-android {
-  defaultConfig {
-    manifestPlaceholders["appAuthRedirectScheme"] = "com.example.yourapp" // your applicationId
+// build.gradle.kts (app module)
+import java.util.Locale
+
+androidComponents {
+  onVariants { variant ->
+    variant.manifestPlaceholders.put(
+      "appAuthRedirectScheme",
+      variant.applicationId.map { it.lowercase(Locale.ROOT) },
+    )
   }
 }
 ```
 
 ```groovy
-// build.gradle
-android {
-  defaultConfig {
-    manifestPlaceholders += [appAuthRedirectScheme: applicationId]
+// build.gradle (app module)
+androidComponents {
+  onVariants(selector().all()) { variant ->
+    variant.manifestPlaceholders.put(
+      "appAuthRedirectScheme",
+      variant.applicationId.map { it.toLowerCase(Locale.ROOT) }
+    )
   }
 }
 ```
+
+With this block, drop any `appAuthRedirectScheme` you set in `defaultConfig`. An app with a single
+application id, all lowercase and with no suffix on any build type, can keep the one line
+`manifestPlaceholders["appAuthRedirectScheme"] = "com.example.yourapp"` in `defaultConfig` instead.
+
+**On Android, `fanId` signs a fan in only when the browser can come back to your app.** Your
+application id is the redirect's scheme: the sign-in page lowercases that scheme on its way back, and
+cannot use one holding `_` at all, while Android matches the scheme case by case.
+
+- **An underscore (`_`)**: the browser can never hand the fan back to your app. `flutter create`
+  gives one to every project whose name has one, for example `com.example.my_app`. With such an id,
+  `identify(fanId)` fails at once with `invalid_application_id`; to sign fans in with `fanId`, use an
+  application id without one (`com.example.myapp`). Support for such ids is planned.
+- **Any other id** comes back on its lowercased form, which the block above declares for every
+  variant. When your app does not declare it — a placeholder set once in `defaultConfig` that misses
+  a debug build's `.debug` suffix, or an id with an uppercase letter left as it is —
+  `identify(fanId)` fails at once with `invalid_application_id`, its message giving the value to
+  declare.
+
+Either refusal comes before any browser opens, leaves the fan you had as they were, and says in its
+message which case applies; the build and every other mode work as usual.
 
 **iOS** — declare your bundle identifier as a URL scheme in `Info.plist`:
 
@@ -529,13 +575,56 @@ What is worth knowing before you wire it up:
   Register a provider once and the SDK renews the session before it expires, without a visible break:
 
   ```dart
-  Fastory.setHostTokenProvider(() async => await yourBackend.freshJwt()); // return null when you cannot
+  Fastory.setHostTokenResultProvider(() async {
+    final String? jwt = await yourBackend.freshJwt(); // a throw reads as unavailable
+    return jwt == null
+        ? const FastoryHostTokenResult.refused()
+        : FastoryHostTokenResult.token(jwt);
+  });
   ```
+
+  On iOS and Android, answer from your own call's outcome:
+
+  ```swift
+  Fastory.setHostTokenResultProvider { completion in
+      yourBackend.freshJwt { result in
+          switch result {
+          case .success(let jwt): completion(.token(jwt))
+          case .failure(.signedOut): completion(.refused)
+          case .failure: completion(.unavailable)
+          }
+      }
+  }
+  ```
+
+  ```kotlin
+  Fastory.setHostTokenResultProvider { completion ->
+      yourBackend.freshJwt(
+          onToken = { jwt -> completion(FastoryHostTokenResult.Token(jwt)) },
+          onSignedOut = { completion(FastoryHostTokenResult.Refused) },
+          onNetworkError = { completion(FastoryHostTokenResult.Unavailable) },
+      )
+  }
+  ```
+
+  Your provider has three answers (since 0.6.1): a **token**, which the SDK exchanges; **unavailable**
+  when you cannot get one right now — no network, your backend down — which keeps the fan identified
+  with their activities, emits nothing, and has the SDK ask again later; and **refused** when the fan
+  is no longer signed in to your app, which signs them out of Fastory with
+  `FastoryIdentityRevoked(reason: expired)`. On Android and Flutter, a provider that throws before
+  answering reads as unavailable. The 0.5.0 registration,
+  `Fastory.setHostTokenProvider(() async => await yourBackend.freshJwt())`, still works and shares the
+  same slot: its token is a token and its `null` a refusal, so **return `null` only to sign the fan
+  out**. Since 0.6.1, on Android and Flutter, a throw before answering, and on Flutter an answer that
+  does not arrive within 15 seconds, no longer sign the fan out: they read as unavailable.
 
   It refreshes the session server-side while it is still valid (asking no one), and calls your
   provider when that refresh fails or there is no session to refresh — once the session has expired,
   or for a fan restored without a session (below). The call is non-blocking and the SDK never inspects
-  your token. Pass `null` to clear it. With no provider, a session simply lapses when it expires. A fan
+  your token. Pass `null` to clear it. With no provider, a session simply lapses when it expires.
+  Since 0.6.1, a refresh that gets no answer, a `429` or a `5xx` signs no one out for want of a
+  provider: the fan stays identified until the server refuses a refresh, as it does once the session
+  has expired, and the SDK refreshes again on the delay described below. A fan
   who signed in with `FastoryFanId()` needs no provider, and the SDK never calls yours for them: you
   did not sign them in. The SDK keeps that fan signed in on its own — see *What the SDK stores, and
   how a fan's session ends* below.
@@ -544,7 +633,17 @@ What is worth knowing before you wire it up:
   nothing could renew it, `rejected` (with the server's `code`) when a renewal was refused. Re-`identify`
   with a fresh token, or let the fan continue anonymously — you are never left with a blank panel.
   `logout()` and a failed `identify()` never emit it. For a `fanId` fan it can arrive shortly after
-  launch, and `identify(FastoryFanId())` is how they sign in again.
+  launch, and `identify(FastoryFanId())` is how they sign in again. When a renewal presents the fan's
+  credential — your provider's token, or a `fanId` fan's stored refresh token — and the request that
+  presents it gets no answer, a `429` or a `5xx`, nothing is refused: the fan stays identified, their
+  activities are kept, no event is emitted, and the SDK retries the renewal on its own after 30
+  seconds, then twice as long after each attempt that fails the same way, up to 5 minutes, and not
+  before a `Retry-After` of up to an hour the server sent. The same holds for a
+  `hostToken` fan when the exchange of your publishable key that the renewal needs first, as at
+  launch, gets no answer or a `5xx`: the SDK exchanges the key again at its next try. When it gets a
+  `429`, with or without `sdk_rate_limited`, the fan and their activities are kept too, but the SDK does not retry it
+  on its own before the next launch. A key the server refuses still ends the session with `rejected` and the server's
+  `code`.
 - **A verified fan survives an app restart, and their session can come back in the background.** The
   SDK stores the identity and restores it at `configure`, with no `identityResolved` — it restores,
   it does not resolve. The session behind it is not stored, so the hub, the panel and the games show
@@ -562,16 +661,19 @@ What is worth knowing before you wire it up:
   the surfaces show them anonymous, and your app receives nothing — no `FastoryIdentityRevoked`, no
   `FastoryIdentityResolved` — since a provider may still come. Register one and the SDK asks it right
   after, on the next turn of the main thread: a token for the same fan brings the session back with
-  no event, and `null` drops the fan to anonymous with `FastoryIdentityRevoked(reason: expired)`.
+  no event, `unavailable` leaves the fan as they are until the SDK asks again, and a refusal drops the
+  fan to anonymous with `FastoryIdentityRevoked(reason: expired)`.
   Calling `identify` again works too, and an answer for the restored fan that comes back once
   `identify` has resolved or failed is ignored.
   Beside the identity the SDK stores **no token for a `hostToken` fan, and a refresh token for a
   `fanId` fan** — see *What the SDK stores, and how a fan's session ends* below.
 - **Failures are typed and leave a clean state.** `identify` rejects with a `PlatformException` whose
-  `code` you branch on. Three are refused before anything is attempted, and leave the fan you had
+  `code` you branch on. Four are refused before anything is attempted, and leave the fan you had
   exactly as they were, signed in or anonymous: `identify_mode_unavailable` for an identified mode on
-  the slug path, `not_configured` if `configure` has not run, and `invalid_host_token` for a blank
-  JWT. Three leave the SDK anonymous: `login_cancelled` for a dismissed browser,
+  the slug path, `not_configured` if `configure` has not run, `invalid_host_token` for a blank
+  JWT, and, on Android, `invalid_application_id` for `fanId` from an app the sign-in cannot return
+  to: an underscore in its application id, or a scheme the app does not declare (see *Setting up
+  `fanId`*). Three leave the SDK anonymous: `login_cancelled` for a dismissed browser,
   `identify_rejected` (with the API's own code in `details['code']`) when the assertion or the login
   code is refused — a malformed or expired JWT included — and `identify_network_error`. None leaves it
   half-identified.
@@ -588,8 +690,11 @@ What is worth knowing before you wire it up:
 - **A hub or a panel on screen follows the signed-in fan (the hub since 0.5.0).** When an `identify` signs in
   a fan, or a different one, and when `logout()`, a lapsed session or a failed `identify` drops one,
   an open hub or panel reloads — signed in as the new fan, or anonymous. A panel reloads on the
-  screen it was opened on, your `sequenceId` included. Identifying the same fan again, a background
-  renewal, and `identify(FastoryAnonymous())` while no fan is signed in reload nothing. The reload
+  screen it was opened on, your `sequenceId` included. The same fan signing in another way — with a
+  host token, then with `fanId`, or the reverse — reloads it too, signed in as that fan. Identifying
+  the same fan again the same way, a background renewal, and `identify(FastoryAnonymous())` while no
+  fan is signed in reload nothing, unless the fan's data was being cleared meanwhile, by `logout()`
+  or a lapsed session: the page then reloads once, signed in as that fan. The reload
   does not keep the fan's scroll position, and it emits no opening or closing event — no `hubOpened`
   or `hubClosed`, no `membershipOpened` or `membershipClosed`. Games learn of the change without
   reloading.
@@ -607,8 +712,10 @@ pages store on their own sites (see *Sessions and stored data*):
 | Mode | What the SDK stores | What brings the session back at the next launch |
 |---|---|---|
 | `FastoryAnonymous()` | nothing | nothing to bring back: each page keeps its own visitor |
-| `FastoryHostToken(jwt)` | the identity — its mode and the fan's `fanId`, an account identifier, not a credential — and **no token** | your provider (`setHostTokenProvider`), asked in the background while the fan has no session — at `configure`, at its registration if that comes later, and at each opening — so register it before `configure`. With none, nothing until you register one or call `identify` again |
+| `FastoryHostToken(jwt)` | the identity — its mode and the fan's `fanId`, an account identifier, not a credential — and **no token** | your provider (`setHostTokenProvider`, or `setHostTokenResultProvider` since 0.6.1), asked in the background while the fan has no session — at `configure`, at its registration if that comes later, and at each opening — so register it before `configure`. An answer of `unavailable` keeps the fan and their activities until the next attempt. With none, nothing until you register one or call `identify` again |
 | `FastoryFanId()` | the identity, and the **refresh token** the fan's login returned | the SDK itself, at launch, with no browser and no call to your code |
+
+*Store submission checklist* below gathers the rest of what a store review asks about the SDK.
 
 The identity is kept in your app's ordinary preferences (`UserDefaults` on iOS, `SharedPreferences`
 on Android), scoped to the environment and the publishable key it was resolved under. The refresh
@@ -755,8 +862,9 @@ try {
   instance, keeps it for that fan, to be sent once they are identified again; in between, new calls
   throw `fan_not_identified`. A fan restored at launch is already identified: you need not identify
   them again at every launch, and doing so offline makes that `identify` fail. A `hostToken` fan
-  restored without a session gets it back only through your `setHostTokenProvider`: a provider that
-  cannot answer offline signs the fan out, which erases the queue.
+  restored without a session gets it back only through your provider: one that answers unavailable
+  offline keeps the fan and the queue, and is asked again at the next attempt; before 0.6.1, a
+  provider that could not answer offline signed the fan out, which erased the queue.
 - **Credited once.** Each activity carries an identifier the SDK generates and sends unchanged on
   every attempt, so an activity sent again after a lost answer is credited only once.
 - **`onActivityNotCredited`.** What an activity earns is decided by Fastory — 1 star, and at most 10
@@ -837,7 +945,7 @@ The SDK exposes a broadcast stream of lifecycle events:
 | `identityResolved` | `{mode, fanId}` | `identify` resolved an identity — once per resolution, before any hub or game opening carrying it. `fanId` is null when anonymous |
 | `surfaceLoadFailed` | `{surface, reason, code, statusCode}` | A hub, a game or (since 0.5.0) the membership panel did not load (see below) |
 | `activityNotCredited` | `{activityType, metadata, reason, code}` | An activity declared with `trackActivity` left the queue without a star, once per activity — on iOS `fastoryActivityNotCredited(_:)`, on Android `onActivityNotCredited`, on Flutter `FastoryActivityNotCredited` (since 0.6.0, see *Activities*) |
-| `identityRevoked` | `{reason, code}` | The SDK dropped an identified fan — `hostToken` or `fanId` — on its own: the session expired unrenewably (`expired`) or a renewal was refused (`rejected`, with the server's `code`). For a `fanId` fan it can arrive shortly after launch. The fan is now anonymous; `logout()` never emits it |
+| `identityRevoked` | `{reason, code}` | The SDK dropped an identified fan — `hostToken` or `fanId` — on its own: the session expired unrenewably (`expired`) or a renewal was refused (`rejected`, with the server's `code`). For a `fanId` fan it can arrive shortly after launch. The revoked fan's session is gone; `logout()` never emits it, but a revocation already under way when you call `logout()`, `identify` or `configure` is still reported, once, before anything that call announces |
 
 Events are Dart sealed classes — switch over the event instance:
 
@@ -1302,6 +1410,124 @@ One effect to expect on the hub, on both platforms: a control its page pins to t
 
 If a surface fails to load (airplane mode, no network, a page that answers an error), the SDK shows a native error state with a retry action — no blank white WebView is left on screen, and none is kept for later: a surface closed on its error state starts over at its next opening. The message is localized — English, French and Spanish, following the fan's device language; when none of the device's languages is one of those, the `locale` you configured is used if it is one, English otherwise — and tells a lost connection (*No internet connection.*) from any other failure (*Something went wrong.*). With VoiceOver or TalkBack on, pressing Retry on any surface moves the focus onto a loading indicator labelled *Loading…*, and the end of the wait is spoken — *Content loaded.* when the page opens, the error message when it does not; the same language rule applies. On Android you may override the six string resources by redefining them, for every language you ship: a redefinition in `values/` alone leaves the SDK's French and Spanish tables in force on those devices. On iOS the texts cannot be overridden. **Since 0.4.0 the game sheet has the same error view**, and every surface reports the failure to your app as `FastorySurfaceLoadFailed` (see *When a surface does not load*).
 
+## Store submission checklist
+
+What the SDK brings to your app's review on the App Store and Google Play, item by item, for the
+version this guide documents. Your own code, and what the pages of your Fanzone collect on their own
+sites, are yours to declare beside it.
+
+### On both stores
+
+- [ ] **Minimum OS versions.** iOS 15.0 and Android `minSdk` 24: see *Prerequisites*. The SDK sets no
+  `targetSdk`; yours applies.
+- [ ] **Network.** The SDK reaches the hosts listed under *Which hosts does the SDK contact?* in the
+  FAQ — in production and on staging, all over `https`. It adds no App Transport Security
+  exception on iOS, and no cleartext permission or network security configuration on Android.
+- [ ] **Permissions.** On Android the SDK's own manifest declares `INTERNET` and nothing else.
+  AppAuth, which it brings, declares `INTERNET` too, plus a `<queries>` entry for browsable `https`
+  intents, which lets the login find a browser. The AndroidX libraries it depends on add their usual
+  entries, as in any app that uses them — `androidx.core`'s signature-level
+  `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` among them. None of these declares location, camera,
+  microphone, storage, notifications or the advertising ID. On iOS the SDK asks for no permission
+  and needs no usage description in your `Info.plist`.
+- [ ] **Camera and file pickers in a page.** The SDK does not handle a page's request for the camera
+  or the microphone, or for a file picker: on Android its WebViews refuse the camera and the
+  microphone and open no file picker; on iOS the SDK leaves them to WebKit and adds no usage
+  description. If your Fanzone offers a game that uses the camera, try it on a device of each
+  platform before you submit, and ask your Fastory contact if your app must support it.
+- [ ] **No tracking.** The SDK reads no advertising identifier (IDFA or the Android advertising ID),
+  links no AppTrackingTransparency or AdSupport framework, and bundles no analytics library. The pages
+  it opens carry `consent=0`: the web player shows no cookie banner of its own and does not assume
+  analytics consent (see *Consent*).
+- [ ] **The data the SDK handles.** Declare it in your App Store privacy label and your Google Play
+  data safety form, beside what the pages store on their own sites (see *Sessions and stored data*).
+  Every row but the last travels over `https` to the API host of your environment. The bridge
+  answer never leaves the device: the SDK hands it, inside your app, to the Fastory page (hub, panel
+  or game) that asked for it:
+
+  | Data | When | Kept on the device |
+  |---|---|---|
+  | Your publishable key and your app's identifier (bundle identifier, package name) | at `configure`, on the publishable-key path | they ship in your app |
+  | The fan's `fanId`, an account identifier | once you identify a fan with `FastoryHostToken` or `FastoryFanId` | yes, in your app's preferences |
+  | Your host token, the JWT your backend signs | at `identify` with `FastoryHostToken`, and from your provider | never |
+  | The refresh token of a `fanId` fan, a credential | at the fan's login, at each renewal, and at `logout()` or a change of fan, to revoke it | yes: in the Keychain on iOS, encrypted in a no-backup file on Android |
+  | Each activity you declare with `trackActivity`: its type, the metadata you pass, and when it occurred | as soon as the network and the fan's session allow | yes, until sent: at most 100, at most 7 days, out of device backups |
+  | The bridge answer: for an identified fan, the Fastory session the SDK obtained for them, or what you set with `setBridgeReply` | when a page asks | no |
+
+  Map each row to the store's categories by what it holds: `fanId` is a user identifier, and an
+  activity holds what your app puts in it. *What the SDK stores, and how a fan's session ends* says
+  where each item lives and when it is erased.
+- [ ] **WebViews and cookies.** The SDK's WebViews run JavaScript and keep web storage. On Android
+  they accept third-party cookies, in the process-wide `CookieManager` your app shares; on iOS they
+  use the default website data store, shared with your app. `logout()` erases the Fastory cookies and
+  storage only (see *Sessions and stored data*).
+- [ ] **Sign-in, only if you offer `FastoryFanId()`.** The fan signs in to their Fastory account in
+  the system browser — `ASWebAuthenticationSession` on iOS, a Custom Tab on Android — through
+  AppAuth, never in a WebView. The browser returns to your app on a URL scheme equal to the
+  identifier your app runs under. *Setting up `fanId`* has the declaration for each platform. On
+  Android that identifier includes a build type's `applicationIdSuffix`, while `applicationId` read
+  inside `defaultConfig` does not: derive `appAuthRedirectScheme` for each variant, as that section
+  shows, or `identify(fanId)` fails on that build with `invalid_application_id`.
+- [ ] **Account deletion.** The SDK creates no account in your app and has no account-deletion call.
+  `logout()` signs the fan out of Fastory and erases what the SDK keeps on the device; it deletes
+  nothing on our servers. Fastory keeps a record of each fan it has identified, and the activities
+  credited to them. A `FastoryHostToken` fan is your user: call `logout()` when you delete their
+  account, then ask your Fastory contact to delete what Fastory holds for that fan. A
+  `FastoryFanId` fan's account is a Fastory account; if your review asks how it is deleted, ask your
+  Fastory contact.
+
+### App Store
+
+- [ ] **Privacy manifest.** The SDK ships its own `PrivacyInfo.xcprivacy` in its resource bundle,
+  through Swift Package Manager and CocoaPods alike, so your app's privacy manifest no longer needs
+  to declare what the SDK does on its own. Keep any entry your app needs for its own use, such as
+  `UserDefaults` read by your code or by another library. The SDK's manifest declares:
+
+  - the one API it uses from Apple's list of APIs that need a declared reason: `UserDefaults`, your
+    app's standard defaults, where it keeps the identified fan (`fanId` and mode), with the reason
+    `CA92.1`;
+  - two collected data types, both linked to the fan, used for your app's functionality and not
+    for tracking: a user ID (`fanId`) and product interaction (the activities you declare with
+    `trackActivity`);
+  - no tracking and no tracking domain.
+
+  What you hand the SDK beyond that stays yours to declare in your own manifest: the data you put
+  in an activity's metadata, and the claims your host token carries about the fan besides its
+  identifier. A verified `email` claim, for one, lets Fastory keep that address with the fan's
+  account. AppAuth ships its own privacy manifest, which declares no collected data, no tracking and no API from that list.
+  Xcode's privacy report, which the Organizer generates from an archive of your app, gathers the
+  manifests your app bundles: check the SDK's declarations there beside your own.
+- [ ] **Keychain.** A `fanId` fan's refresh token is a generic-password item in your app's default
+  access group, readable after first unlock, on this device only, never synchronised to iCloud
+  Keychain. If other apps of your team share that group, read *What the SDK stores, and how a fan's
+  session ends*.
+- [ ] **Encryption.** On iOS the SDK's own code calls no encryption API: its traffic is `https`
+  through the system's URL loading, and its one secret is in the Keychain. AppAuth hashes the
+  login's PKCE verifier with SHA-256.
+- [ ] **URL scheme.** With `FastoryFanId()`, your bundle identifier is declared under
+  `CFBundleURLTypes` (see *Setting up `fanId`*). Without it, declare nothing.
+- [ ] **Review notes.** What the hub shows and how the login runs: see *Will this pass Apple App Store
+  review / TestFlight?* in the FAQ.
+
+### Google Play
+
+- [ ] **The `appAuthRedirectScheme` placeholder** is set, or the build fails at manifest merge,
+  whether or not you offer `FastoryFanId()` (see *Setting up `fanId`*).
+- [ ] **Merged manifest.** The SDK adds two activities and a content provider, none of them
+  exported. AppAuth adds an activity that is not exported, and `RedirectUriReceiverActivity`, which
+  is exported, with an intent filter on your `appAuthRedirectScheme`: it is how the browser hands the
+  fan back after the login. Through `androidx.lifecycle:lifecycle-process` your app also gets the
+  `androidx.startup` provider; keep it (see *Known limitations*). Its other AndroidX libraries add
+  their usual entries, as in any app that uses them.
+- [ ] **R8 / ProGuard.** Nothing to add: the library ships its own keep rule, which R8 merges into
+  your configuration (see *Do we need ProGuard / R8 rules?* in the FAQ). Open the hub once on a
+  minified release build before you upload it.
+- [ ] **Backups.** The refresh token and the activity queue sit in your app's no-backup files
+  directory, so no backup carries them. The identity is in your app's preferences, in the
+  preferences file `com.fastory.sdk.identity`, which your backup rules may exclude like any other.
+- [ ] **Encryption.** On Android the SDK encrypts one item itself, the refresh token, with an AES-GCM
+  key held in the Android Keystore; its traffic is `https`.
+
 ## FAQ
 
 **Can we use our own in-app WebView policy / browser component?**
@@ -1311,10 +1537,10 @@ No — the two WebViews are owned and configured by the SDK (URL interception, s
 No. The SDK's Android module declares its keep rule with `consumerProguardFiles`, which is what makes R8 merge that rule into your application's configuration when it shrinks — whether your R8 setup is hand-written or derived from AGP's defaults. The rule keeps the bridge's JavaScript entry point, the one member R8 finds no caller for, because the WebView reaches it by reflection. Everything else the SDK uses — the platform `android.webkit.WebView`, standard Flutter plugin registration — is covered by default Flutter/AGP rules. If your build uses aggressive custom shrinking and you still hit an issue, keep the `com.fastory.sdk` package and report it to us.
 
 **What does the SDK add to app size?**
-It is intentionally ultra-light: Dart plugin glue plus thin native view controllers around system WebViews. No bundled UI frameworks and no analytics libraries. Since 0.5.0 every channel depends on AppAuth, the reference OpenID library the `fanId` login runs through; it arrives with the SDK, and you never declare it yourself. The Swift package declares that one dependency, `AppAuth-iOS` up to the next minor from 1.7.5 — the Flutter plugin's iOS side takes the same library as the `AppAuth` pod, `~> 1.7`. The Android library depends on six libraries — `androidx.core:core-ktx:1.13.1`, `androidx.appcompat:appcompat:1.7.0`, `com.google.android.material:material:1.12.0`, `androidx.webkit:webkit:1.11.0`, `androidx.lifecycle:lifecycle-process:2.6.1` and `net.openid:appauth:0.11.1` — the first five of which most Android apps already resolve; AppAuth is the one that asks for the manifest placeholder under *Setting up `fanId`*. A Gradle build lists all six in its dependency report. Expect a negligible footprint (well under 1 MB per platform).
+It is intentionally ultra-light: Dart plugin glue plus thin native view controllers around system WebViews. No bundled UI frameworks and no analytics libraries. Since 0.5.0 every channel depends on AppAuth, the reference OpenID library the `fanId` login runs through; it arrives with the SDK, and you never declare it yourself. The Swift package declares that one dependency, `AppAuth-iOS` up to the next minor from 1.7.5. The Flutter plugin's iOS side takes the same library through whichever dependency manager your app uses: with Swift Package Manager, the plugin's `Package.swift` declares `AppAuth-iOS` up to the next minor from 1.7.5, the same range as the Swift package; with CocoaPods, its podspec declares the `AppAuth` pod as `~> 1.7`. The Android library depends on six libraries — `androidx.core:core-ktx:1.13.1`, `androidx.appcompat:appcompat:1.7.0`, `com.google.android.material:material:1.12.0`, `androidx.webkit:webkit:1.11.0`, `androidx.lifecycle:lifecycle-process:2.6.1` and `net.openid:appauth:0.11.1` — the first five of which most Android apps already resolve; AppAuth is the one that asks for the manifest placeholder under *Setting up `fanId`*. A Gradle build lists all six in its dependency report. Expect a negligible footprint (well under 1 MB per platform).
 
 **Will this pass Apple App Store review / TestFlight?**
-The SDK displays the partner's own web content (your Fanzone) in a WebView, with no payments and no downloadable code beyond regular web pages, and no page it shows renders a login form. The one sign-in it can run, `FastoryFanId()`, is yours to offer or not: it opens the Fastory login in the system browser (`ASWebAuthenticationSession`, the platform's own sheet for signing in with an external account), never in a WebView. This is standard partner-content embedding. Prize-based games remain subject to the usual App Store Review Guidelines on contests (the contest organizer is the partner/Fastory, not Apple — state this in your contest rules as usual).
+The SDK displays the partner's own web content (your Fanzone) in a WebView, with no payments and no downloadable code beyond regular web pages, and no page it shows renders a login form. The one sign-in it can run, `FastoryFanId()`, is yours to offer or not: it opens the Fastory login in the system browser (`ASWebAuthenticationSession`, the platform's own sheet for signing in with an external account), never in a WebView. This is standard partner-content embedding. Prize-based games remain subject to the usual App Store Review Guidelines on contests (the contest organizer is the partner/Fastory, not Apple — state this in your contest rules as usual). Before you submit, go through *Store submission checklist* above.
 
 **Which environments exist?**
 Production (`https://fanzone.me`) and staging (`https://staging.fanzone.me`). A development environment takes a base URL of your own (`developmentBaseUrl`), for testing against a Fanzone you serve yourself.
@@ -1345,8 +1571,8 @@ none of them is a retry loop: each is triggered by a call of yours or a tap of t
 An identified fan adds requests to the same host, each the consequence of a call of yours or of the
 session itself: the exchange behind `identify` with `FastoryHostToken` or `FastoryFanId`, the
 handoff that carries the session into the hub when it opens, the renewals that keep that session
-alive, and, for a `fanId` fan, one at every launch to renew the stored sign-in and one at `logout()`
-or at a change of fan to revoke it.
+alive, the activities you declare with `trackActivity`, and, for a `fanId` fan, one at every launch
+to renew the stored sign-in and one at `logout()` or at a change of fan to revoke it.
 Configured with the deprecated `fanzoneSlug` the SDK calls no endpoint at all. Anything else your fan
 reaches through a hub tile leaves for the system browser and is not the SDK's traffic.
 

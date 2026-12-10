@@ -73,7 +73,7 @@ enum FastoryIdentityExchangeClassifier {
         switch bootstrap {
         case .unreachable:
             return .network
-        case .rejected(let code):
+        case .rejected(let code, _, _):
             return .rejected(code: code)
         case .malformedResponse:
             return .rejected(code: nil)
@@ -150,18 +150,19 @@ final class FastoryDelegatedSessionClient {
         environment: FastoryEnvironment,
         completion: @escaping (Result<FastoryDelegatedSession, FastoryIdentifyError>) -> Void
     ) {
-        exchange(jwt: jwt, workspaceId: workspaceId, origin: origin, environment: environment) { result, _ in
+        exchange(jwt: jwt, workspaceId: workspaceId, origin: origin, environment: environment) { result, _, _ in
             completion(result)
         }
     }
 
-    /// The same exchange, handing back the HTTP status the answer carried, `nil` with none.
+    /// The same exchange, handing back the HTTP status the answer carried and the delay its
+    /// `Retry-After` asked for, `nil` with none.
     func exchange(
         jwt: String,
         workspaceId: String,
         origin: String,
         environment: FastoryEnvironment,
-        completion: @escaping (Result<FastoryDelegatedSession, FastoryIdentifyError>, Int?) -> Void
+        completion: @escaping (Result<FastoryDelegatedSession, FastoryIdentifyError>, Int?, TimeInterval?) -> Void
     ) {
         var request = URLRequest(url: environment.embedTokenURL)
         request.httpMethod = "POST"
@@ -176,7 +177,8 @@ final class FastoryDelegatedSessionClient {
         performRequest(request) { data, response, error in
             let result = Self.session(from: data, response: response, error: error, keepsRefreshToken: false)
             let status = Self.status(of: response, error: error)
-            DispatchQueue.main.async { completion(result, status) }
+            let retryAfter = Self.retryAfter(of: response, error: error)
+            DispatchQueue.main.async { completion(result, status, retryAfter) }
         }
     }
 
@@ -230,18 +232,19 @@ final class FastoryDelegatedSessionClient {
             publishableKey: publishableKey,
             applicationId: applicationId,
             environment: environment
-        ) { result, _ in
+        ) { result, _, _ in
             completion(result)
         }
     }
 
-    /// The same grant, handing back the HTTP status the answer carried, `nil` with none.
+    /// The same grant, handing back the HTTP status the answer carried and the delay its
+    /// `Retry-After` asked for, `nil` with none.
     func refreshGrant(
         refreshToken: String,
         publishableKey: String,
         applicationId: String,
         environment: FastoryEnvironment,
-        completion: @escaping (FastoryRefreshGrantResult, Int?) -> Void
+        completion: @escaping (FastoryRefreshGrantResult, Int?, TimeInterval?) -> Void
     ) {
         var request = URLRequest(url: environment.embedTokenURL)
         request.httpMethod = "POST"
@@ -257,7 +260,8 @@ final class FastoryDelegatedSessionClient {
         performRequest(request) { data, response, error in
             let result = Self.grantResult(from: data, response: response, error: error)
             let status = Self.status(of: response, error: error)
-            DispatchQueue.main.async { completion(result, status) }
+            let retryAfter = Self.retryAfter(of: response, error: error)
+            DispatchQueue.main.async { completion(result, status, retryAfter) }
         }
     }
 
@@ -282,25 +286,27 @@ final class FastoryDelegatedSessionClient {
 
     /// Renews the embed session before it expires, without involving the host: the session token is
     /// its own credential, and `origin` must be the one it is bound to (the API refuses a mismatch).
-    /// A new token with a fresh TTL comes back. A non-2xx is a refusal — the caller then falls back to
-    /// re-exchanging a fresh host assertion through the provider.
+    /// A new token with a fresh TTL comes back. A failure comes with the status the server answered
+    /// with: the caller reads a `429` or a `5xx`, like no answer at all, as no verdict, and any other
+    /// non-2xx as a refusal.
     func refresh(
         sessionToken: String,
         origin: String,
         environment: FastoryEnvironment,
         completion: @escaping (Result<String, FastoryIdentifyError>) -> Void
     ) {
-        refresh(sessionToken: sessionToken, origin: origin, environment: environment) { result, _ in
+        refresh(sessionToken: sessionToken, origin: origin, environment: environment) { result, _, _ in
             completion(result)
         }
     }
 
-    /// The same refresh, handing back the HTTP status the answer carried, `nil` with none.
+    /// The same refresh, handing back the HTTP status the answer carried and the delay its
+    /// `Retry-After` asked for, `nil` with none.
     func refresh(
         sessionToken: String,
         origin: String,
         environment: FastoryEnvironment,
-        completion: @escaping (Result<String, FastoryIdentifyError>, Int?) -> Void
+        completion: @escaping (Result<String, FastoryIdentifyError>, Int?, TimeInterval?) -> Void
     ) {
         var request = URLRequest(url: environment.embedRefreshURL)
         request.httpMethod = "POST"
@@ -312,7 +318,8 @@ final class FastoryDelegatedSessionClient {
         performRequest(request) { data, response, error in
             let result = Self.refreshed(from: data, response: response, error: error)
             let status = Self.status(of: response, error: error)
-            DispatchQueue.main.async { completion(result, status) }
+            let retryAfter = Self.retryAfter(of: response, error: error)
+            DispatchQueue.main.async { completion(result, status, retryAfter) }
         }
     }
 
@@ -482,6 +489,11 @@ final class FastoryDelegatedSessionClient {
 
     private static func status(of response: URLResponse?, error: Error?) -> Int? {
         error == nil ? (response as? HTTPURLResponse)?.statusCode : nil
+    }
+
+    private static func retryAfter(of response: URLResponse?, error: Error?) -> TimeInterval? {
+        guard error == nil, let http = response as? HTTPURLResponse else { return nil }
+        return FastoryRenewalBackoff.seconds(retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
     }
 
     private static func refreshToken(from payload: [String: Any]) -> String? {

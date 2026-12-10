@@ -41,7 +41,21 @@ internal object WorkspaceResolver {
     internal sealed interface Outcome {
         data class Success(val workspace: Workspace) : Outcome
         /** [code] is the API's machine-readable failure code, e.g. `sdk_key_revoked`. */
-        data class Failure(val code: String) : Outcome
+        data class Failure(val code: String) : Outcome {
+            internal var httpStatus: Int? = null
+                private set
+
+            internal var retryAfterSeconds: Long? = null
+                private set
+
+            internal constructor(code: String, httpStatus: Int, retryAfterSeconds: Long?) : this(code) {
+                this.httpStatus = httpStatus
+                this.retryAfterSeconds = retryAfterSeconds
+            }
+
+            internal val reachedNoVerdict: Boolean
+                get() = code == FastoryLoadFailureClassifier.UNREACHABLE_CODE || (httpStatus ?: 0) in 500..599
+        }
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -67,6 +81,8 @@ internal object WorkspaceResolver {
         { url, key, appId -> httpPost(url, key, appId) }
 
     internal var performRequest: (String, String, String) -> Pair<Int, String?> = DEFAULT_PERFORM_REQUEST
+
+    internal val answeredRetryAfter = ThreadLocal<String?>()
 
     /**
      * Drops everything this resolver holds — and **answers** the waiters rather than forgetting
@@ -129,6 +145,11 @@ internal object WorkspaceResolver {
         outcome = null
     }
 
+    internal fun rearmAfterNoVerdict() {
+        val failure = outcome as? Outcome.Failure ?: return
+        if (failure.reachedNoVerdict) outcome = null
+    }
+
     internal fun resolve(config: FastoryConfig) {
         val key = config.publishableKey ?: return
         discardOutcomeFromAnotherConfiguration(config)
@@ -150,11 +171,13 @@ internal object WorkspaceResolver {
         stateConfig = config
         val url = config.bootstrapUrl
         executor.execute {
+            answeredRetryAfter.remove()
             val (status, body) = try {
                 performRequest(url, key, appId)
             } catch (_: Exception) {
                 -1 to null
             }
+            val retryAfter = FastoryRenewalBackoff.seconds(answeredRetryAfter.get())
             handler.post {
                 // The other half of the stamp. Written when the request starts and never read when it
                 // lands, the stamp lets a re-configure be overtaken by its own predecessor: this
@@ -163,7 +186,7 @@ internal object WorkspaceResolver {
                 // workspace against the current stamp and hands it to the current configuration's
                 // waiters (SPEC § 2.1). A stale exchange is dropped; the live one is right behind it.
                 if (stateConfig != config) return@post
-                finish(parse(status, body))
+                finish(parse(status, body, retryAfter))
             }
         }
     }
@@ -175,7 +198,7 @@ internal object WorkspaceResolver {
         if (!isResolving) resolve(config)
     }
 
-    private fun parse(status: Int, body: String?): Outcome {
+    private fun parse(status: Int, body: String?, retryAfterSeconds: Long?): Outcome {
         if (status < 0) return Outcome.Failure("sdk_unreachable")
         val json = body?.let {
             try {
@@ -188,7 +211,7 @@ internal object WorkspaceResolver {
             // The status is read before the body is required to parse: a refusal is a fact even
             // when its body is a proxy's HTML error page or absent, and only the status can name
             // it then.
-            return Outcome.Failure(json?.optString("code")?.ifBlank { null } ?: "http_$status")
+            return Outcome.Failure(json?.optString("code")?.ifBlank { null } ?: "http_$status", status, retryAfterSeconds)
         }
         val workspace = json?.optJSONObject("workspace")
             ?: return Outcome.Failure("sdk_malformed_response")
@@ -218,6 +241,7 @@ internal object WorkspaceResolver {
             connection.doOutput = true
             connection.outputStream.use { it.write("{}".toByteArray()) }
             val status = connection.responseCode
+            answeredRetryAfter.set(connection.getHeaderField("Retry-After"))
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             status to stream?.bufferedReader()?.use { it.readText() }
         } finally {

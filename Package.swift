@@ -5,8 +5,9 @@ import PackageDescription
 // cannot resolve a package held in a subdirectory; the Flutter plugin under flutter/ falls outside
 // every declared target path, so the two channels coexist here without SwiftPM ever seeing it.
 //
-// A single library target. Its only resources are the string tables the native error view
-// reads, one per language, which is why the manifest names a default localization.
+// A single library target. Its resources are the SDK's privacy manifest and the string tables
+// the native error view reads, one per language, which is why the manifest names a default
+// localization.
 let package = Package(
     name: "FastorySDK",
     defaultLocalization: "en",

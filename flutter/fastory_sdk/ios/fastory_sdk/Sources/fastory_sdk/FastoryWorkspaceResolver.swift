@@ -5,14 +5,14 @@ import Foundation
 /// the host as `FastoryLoadFailure.code` or `FastoryIdentifyError.rejected(code:)`.
 enum FastoryBootstrapError: Error, Equatable, Sendable, CustomStringConvertible {
     case unreachable
-    case rejected(code: String)
+    case rejected(code: String, httpStatus: Int? = nil, retryAfter: TimeInterval? = nil)
     case malformedResponse
 
     var description: String {
         switch self {
         case .unreachable:
             return "could not reach the Fastory API to resolve the publishable key"
-        case .rejected(let code):
+        case .rejected(let code, _, _):
             return "publishable key rejected: \(code)"
         case .malformedResponse:
             return "unexpected response from the Fastory API"
@@ -26,7 +26,7 @@ enum FastoryBootstrapError: Error, Equatable, Sendable, CustomStringConvertible 
     /// Every other refusal costs one request per tap, which is the fan's own business — this one
     /// costs everyone behind the same address a block with no expiry.
     var forbidsRetry: Bool {
-        guard case .rejected(let code) = self else { return false }
+        guard case .rejected(let code, _, _) = self else { return false }
         return code == FastoryLoadFailureClassifier.rateLimitedCode
     }
 
@@ -38,10 +38,42 @@ enum FastoryBootstrapError: Error, Equatable, Sendable, CustomStringConvertible 
         switch self {
         case .unreachable:
             return FastoryLoadFailureClassifier.unreachableCode
-        case .rejected(let code):
+        case .rejected(let code, _, _):
             return code
         case .malformedResponse:
             return FastoryLoadFailureClassifier.malformedResponseCode
+        }
+    }
+
+    var httpStatus: Int? {
+        guard case .rejected(_, let status, _) = self else { return nil }
+        return status
+    }
+
+    var retryAfter: TimeInterval? {
+        guard case .rejected(_, _, let retryAfter) = self else { return nil }
+        return retryAfter
+    }
+
+    var reachedNoVerdict: Bool {
+        switch self {
+        case .unreachable:
+            return true
+        case .rejected(_, let status, _):
+            return status.map { (500...599).contains($0) } ?? false
+        case .malformedResponse:
+            return false
+        }
+    }
+
+    static func == (lhs: FastoryBootstrapError, rhs: FastoryBootstrapError) -> Bool {
+        switch (lhs, rhs) {
+        case (.unreachable, .unreachable), (.malformedResponse, .malformedResponse):
+            return true
+        case (.rejected(let left, _, _), .rejected(let right, _, _)):
+            return left == right
+        default:
+            return false
         }
     }
 }
@@ -152,6 +184,11 @@ final class FastoryWorkspaceResolver {
         state = .idle
     }
 
+    func rearmAfterNoVerdict() {
+        guard case .failed(let error) = state, error.reachedNoVerdict else { return }
+        state = .idle
+    }
+
     /// Starts the exchange if it has not run for this configuration yet.
     func resolve(config: FastoryConfig) {
         guard let key = config.publishableKey else { return }
@@ -222,7 +259,11 @@ final class FastoryWorkspaceResolver {
             let namedCode = (payload?["code"] as? String).flatMap { code in
                 code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : code
             }
-            finish(.failure(.rejected(code: namedCode ?? "http_\(httpResponse.statusCode)")))
+            finish(.failure(.rejected(
+                code: namedCode ?? "http_\(httpResponse.statusCode)",
+                httpStatus: httpResponse.statusCode,
+                retryAfter: FastoryRenewalBackoff.seconds(retryAfter: httpResponse.value(forHTTPHeaderField: "Retry-After"))
+            )))
             return
         }
         guard let payload,

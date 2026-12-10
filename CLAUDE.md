@@ -46,7 +46,7 @@ dependencies:
     git:
       url: https://github.com/fastoryapp/fastory-sdk-mobile
       path: flutter/fastory_sdk
-      ref: sdk-v0.6.0
+      ref: sdk-v0.6.1
 ```
 
 A native Android app adds the library from Maven Central instead, pinned to the exact version — and
@@ -54,15 +54,16 @@ never alongside the plugin, whose bundled copy of the same classes would collide
 
 ```kotlin
 dependencies {
-    implementation("io.fastory:fastory-sdk:0.6.0")
+    implementation("io.fastory:fastory-sdk:0.6.1")
 }
 ```
 
-Public API surface (normative in `SPEC.md §2`): **9 methods** — `Fastory.configure(FastoryConfig)`,
+Public API surface (normative in `SPEC.md §2`): **10 methods** — `Fastory.configure(FastoryConfig)`,
 `Fastory.openGames()`, since 0.5.0 `Fastory.openMembership({String? sequenceId})`,
 `Fastory.close()`, since 0.4.0 `Fastory.identify(FastoryIdentity)` +
 `Fastory.logout()`, since 0.4.0 `Fastory.setBridgeReply(type, payload)`, since 0.5.0
-`Fastory.setHostTokenProvider(provider)`, and since 0.6.0 `Fastory.trackActivity(type, {metadata})` —
+`Fastory.setHostTokenProvider(provider)`, since 0.6.0 `Fastory.trackActivity(type, {metadata})`, and
+since 0.6.1 `Fastory.setHostTokenResultProvider(provider)` —
 and **12 events** on
 `Fastory.events` (`FastoryHubOpened`, `FastoryHubClosed`, since 0.5.0 `FastoryMembershipOpened` and
 `FastoryMembershipClosed`, `FastoryGameOpened(slug)`,
@@ -193,7 +194,9 @@ that answers `null` signs that fan out at its registration rather than at the ne
   after first unlock, this device only, never synchronised; on Android in a no-backup file encrypted
   under an Android Keystore key. Never repeat "the SDK never stores a token" — it is false for a
   `fanId` fan. A host whose default Keychain group is shared with other apps of its team shares the
-  item with them; say so when one asks about Keychain sharing.
+  item with them; say so when one asks about Keychain sharing. For everything else a store review
+  asks about the SDK — permissions, network, privacy manifest, the sign-in redirect — point to
+  *Store submission checklist* in `README.md`.
 - **A `fanId` fan stays signed in across launches, and its session ends three ways.** At launch the
   SDK renews it silently from the refresh token, so the hub, the panel and the games open signed in;
   the host writes no code for it, and the provider of `setHostTokenProvider` is never called for this

@@ -38,6 +38,8 @@ internal sealed class FastoryRefreshGrantResult {
          * means, so two results with the same outcome stay equal.
          */
         var httpStatus: Int? = null
+
+        var retryAfterSeconds: Long? = null
     }
 }
 
@@ -153,6 +155,8 @@ internal object DelegatedSessionClient {
     /** Seam for tests; production performs the real request. Returns (status, body); status < 0 threw. */
     internal var performRequest: (Request) -> Pair<Int, String?> = { httpPost(it) }
 
+    internal val answeredRetryAfter = ThreadLocal<String?>()
+
     internal fun reset() {
         performRequest = { httpPost(it) }
     }
@@ -180,7 +184,14 @@ internal object DelegatedSessionClient {
         )
         executor.execute {
             val (status, responseBody) = safeRequest(request)
-            handler.post { callback(session(status, responseBody, keepsRefreshToken = false)) }
+            val retryAfter = answeredRetryAfterSeconds()
+            handler.post {
+                callback(
+                    session(status, responseBody, keepsRefreshToken = false).also { result ->
+                        (result.exceptionOrNull() as? FastoryIdentifyException)?.retryAfterSeconds = retryAfter
+                    },
+                )
+            }
         }
     }
 
@@ -251,7 +262,14 @@ internal object DelegatedSessionClient {
         )
         executor.execute {
             val (status, responseBody) = safeRequest(request)
-            handler.post { callback(grantResult(status, responseBody)) }
+            val retryAfter = answeredRetryAfterSeconds()
+            handler.post {
+                callback(
+                    grantResult(status, responseBody).also { result ->
+                        (result as? FastoryRefreshGrantResult.Failed)?.retryAfterSeconds = retryAfter
+                    },
+                )
+            }
         }
     }
 
@@ -287,8 +305,9 @@ internal object DelegatedSessionClient {
     /**
      * Renews the embed session before it expires, without involving the host: the session token is
      * its own credential, and [origin] must be the one it is bound to (the API refuses a mismatch). A
-     * new token with a fresh TTL comes back. A non-2xx is a refusal — the caller then falls back to
-     * re-exchanging a fresh host assertion through the provider.
+     * new token with a fresh TTL comes back. A failure carries the status the server answered with:
+     * the caller reads a `429` or a `5xx`, like no answer at all, as no verdict, and any other
+     * non-2xx as a refusal.
      */
     fun refresh(
         sessionToken: String,
@@ -306,7 +325,14 @@ internal object DelegatedSessionClient {
         )
         executor.execute {
             val (status, responseBody) = safeRequest(request)
-            handler.post { callback(refreshed(status, responseBody)) }
+            val retryAfter = answeredRetryAfterSeconds()
+            handler.post {
+                callback(
+                    refreshed(status, responseBody).also { result ->
+                        (result.exceptionOrNull() as? FastoryIdentifyException)?.retryAfterSeconds = retryAfter
+                    },
+                )
+            }
         }
     }
 
@@ -396,25 +422,34 @@ internal object DelegatedSessionClient {
         }
     }
 
-    private fun safeRequest(request: Request): Pair<Int, String?> =
-        try {
+    private fun safeRequest(request: Request): Pair<Int, String?> {
+        answeredRetryAfter.remove()
+        return try {
             performRequest(request)
         } catch (_: Exception) {
             -1 to null
         }
+    }
+
+    private fun answeredRetryAfterSeconds(): Long? = FastoryRenewalBackoff.seconds(answeredRetryAfter.get())
 
     private fun session(
         status: Int,
         body: String?,
         keepsRefreshToken: Boolean,
     ): Result<FastoryDelegatedSession> {
+        if (status >= 0 && status !in 200..299 && body == null) {
+            return Result.failure(
+                FastoryIdentityExchangeClassifier.error(
+                    FastoryIdentityExchangeClassifier.classify(status, null),
+                ).also { it.httpStatus = status },
+            )
+        }
         if (status < 0 || body == null) {
-            // Still a network error to the host; the status an empty answer carried is kept for
-            // the activities, which pace a 429 or a 5xx whatever its body.
             return Result.failure(
                 FastoryIdentityExchangeClassifier.error(
                     FastoryIdentityExchangeClassifier.classifyNetwork("network"),
-                ).also { if (status >= 0) it.httpStatus = status },
+                ),
             )
         }
         val json = try {
@@ -511,6 +546,7 @@ internal object DelegatedSessionClient {
             connection.doOutput = true
             connection.outputStream.use { it.write(request.body.toByteArray()) }
             val status = connection.responseCode
+            answeredRetryAfter.set(connection.getHeaderField("Retry-After"))
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             status to stream?.bufferedReader()?.use { it.readText() }
         } finally {

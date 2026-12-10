@@ -19,7 +19,7 @@ const Color kClubRed = Color(0xFFE5484D);
 const String kClubPlatform = 'Flutter';
 
 // The SDK version this package ships, kept in step with the plugin's pubspec.yaml.
-const String kDeclaredSdkVersion = '0.6.0';
+const String kDeclaredSdkVersion = '0.6.1';
 
 // Pointing the demo at a real fanzone needs a real publishable key, and a key must
 // never reach a commit. Run with `--dart-define-from-file=fastory.local.json` (that
@@ -46,6 +46,9 @@ const String kMembershipSequenceId =
 const String kSampleFanToken = 'demo-fan-token';
 const String kSampleHostTokenJwt =
     'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vLWZhbiJ9.not-a-real-signature';
+
+const String kHostToken = String.fromEnvironment('FASTORY_HOST_TOKEN');
+const String kHostTokenJwt = kHostToken == '' ? kSampleHostTokenJwt : kHostToken;
 
 // The activity trackActivity() declares: a type of the host's choosing, with its metadata.
 const String kSampleActivityType = 'article_read';
@@ -79,7 +82,7 @@ const List<IdentityModeOption> kIdentityModes = <IdentityModeOption>[
   IdentityModeOption(identity: FastoryAnonymous(), label: 'anonymous'),
   IdentityModeOption(identity: FastoryFanId(), label: 'fanId'),
   IdentityModeOption(
-    identity: FastoryHostToken(kSampleHostTokenJwt),
+    identity: FastoryHostToken(kHostTokenJwt),
     label: 'hostToken',
   ),
 ];
@@ -134,6 +137,7 @@ const Set<String> kPreflightIdentifyCodes = <String>{
   'identify_mode_unavailable',
   'invalid_identity_mode',
   'invalid_host_token',
+  'invalid_application_id',
 };
 
 /// One line of the activity log. The log is the only place where the ordering of calls, results and
@@ -778,10 +782,23 @@ class SdkConsoleState extends State<SdkConsole> {
       'setHostTokenProvider',
       enabled ? 'provider returning a fresh JWT' : 'cleared',
       () => Fastory.setHostTokenProvider(
-        enabled ? () async => kSampleHostTokenJwt : null,
+        enabled ? () async => kHostTokenJwt : null,
       ),
     );
     if (ok && mounted) setState(() => _hostTokenProviderSet = enabled);
+  }
+
+  /// Registers a provider that answers it cannot get a token right now, as a host offline does: the
+  /// SDK keeps the fan identified with their activities, and asks again later.
+  Future<void> _setHostTokenResultProvider() async {
+    final bool ok = await _call(
+      'setHostTokenResultProvider',
+      'provider answering unavailable',
+      () => Fastory.setHostTokenResultProvider(
+        () async => const FastoryHostTokenResult.unavailable(),
+      ),
+    );
+    if (ok && mounted) setState(() => _hostTokenProviderSet = true);
   }
 
   /// Declares the sample activity for the identified fan. The call returns at once, network or
@@ -1040,6 +1057,10 @@ class SdkConsoleState extends State<SdkConsole> {
                           ),
                 ),
                 _ConsoleButton(
+                  label: 'setHostTokenResultProvider()',
+                  onPressed: _busy ? null : () => unawaited(_setHostTokenResultProvider()),
+                ),
+                _ConsoleButton(
                   label: 'trackActivity()',
                   onPressed: _busy ? null : () => unawaited(_trackActivity()),
                 ),
@@ -1055,6 +1076,8 @@ class SdkConsoleState extends State<SdkConsole> {
               'exchange refuses it with identify_rejected. Both need a publishable key: on the '
               'placeholder slug they answer identify_mode_unavailable. setHostTokenProvider registers the closure the SDK calls back to renew a delegated '
               'session; a FastoryIdentityRevoked event returns the fan to anonymous when it cannot. '
+              'setHostTokenResultProvider registers one answering unavailable, as a host offline '
+              'would: the fan stays identified, and the SDK asks again later. '
               'trackActivity() declares a sample activity, $kSampleActivityType, for the identified '
               'fan, and answers fan_not_identified when there is none; the SDK keeps it on the device '
               'until it can be sent, and one that earns no star comes back as a '

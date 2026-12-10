@@ -56,36 +56,44 @@ public final class FastorySdkPlugin: NSObject, FlutterPlugin {
         let arguments = call.arguments as? [String: Any] ?? [:]
         let hasProvider = arguments["hasProvider"] as? Bool ?? false
         guard hasProvider else {
-            Fastory.setHostTokenProvider(nil)
+            Fastory.setHostTokenResultProvider(nil)
             result(nil)
             return
         }
-        Fastory.setHostTokenProvider { [weak self] completion in
-            // native → Dart, on the main thread the channel requires. A non-string answer (null, a
-            // Flutter error, no handler) is "no token" — the core then revokes with `expired`.
+        Fastory.setHostTokenResultProvider { [weak self] completion in
             DispatchQueue.main.async {
                 guard let self, let channel = self.methodChannel else {
-                    completion(nil)
+                    completion(.refused)
                     return
                 }
-                // Answer once, whichever comes first: Dart's reply or the deadline. A host that
-                // never completes its provider must not stall the renewal forever (SPEC § 5.2) — the
-                // timeout hands back `nil`, and the core then revokes with `expired`.
                 var answered = false
-                let answer: (String?) -> Void = { token in
+                let answer: (FastoryHostTokenResult) -> Void = { hostTokenResult in
                     guard !answered else { return }
                     answered = true
-                    completion(token)
+                    completion(hostTokenResult)
                 }
                 channel.invokeMethod("requestHostToken", arguments: nil) { response in
-                    answer(response as? String)
+                    answer(Self.hostTokenResult(from: response))
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + Self.hostTokenRequestTimeout) {
-                    answer(nil)
+                    answer(.unavailable)
                 }
             }
         }
         result(nil)
+    }
+
+    static func hostTokenResult(from response: Any?) -> FastoryHostTokenResult {
+        if let token = response as? String {
+            return .token(token)
+        }
+        if response is FlutterError || (response as AnyObject?) === FlutterMethodNotImplemented {
+            return .unavailable
+        }
+        if let map = response as? [String: Any], map["unavailable"] as? Bool == true {
+            return .unavailable
+        }
+        return .refused
     }
 
     /// Every refusal is the core's, in its order (SPEC § 14.1). A value the core cannot be handed as it
@@ -115,7 +123,7 @@ public final class FastorySdkPlugin: NSObject, FlutterPlugin {
         return raw as? [String: Any] ?? ["": Double.nan]
     }
 
-    /// How long the SDK waits for a host's `requestHostToken` answer before treating it as "no token".
+    /// How long the SDK waits for a host's `requestHostToken` answer before treating it as unavailable.
     private static let hostTokenRequestTimeout: TimeInterval = 15
 
     private func setBridgeReply(_ call: FlutterMethodCall, result: FlutterResult) {

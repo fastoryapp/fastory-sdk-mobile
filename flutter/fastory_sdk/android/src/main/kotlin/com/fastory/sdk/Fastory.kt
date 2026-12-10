@@ -7,6 +7,7 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.MutableContextWrapper
+import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Handler
@@ -21,6 +22,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import java.lang.ref.WeakReference
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 public interface FastoryEventsListener {
@@ -85,12 +87,49 @@ public interface FastoryEventsListener {
 /**
  * Hands the SDK a fresh host assertion when it needs to renew a delegated session. Registered with
  * [Fastory.setHostTokenProvider], called on the main thread, and answered through `completion` — with
- * a new JWT, or null when the host cannot supply one (the session then lapses to anonymous).
+ * a new JWT, or null when the host no longer signs the fan in (the session then lapses to anonymous).
  * Asynchronous on purpose: fetching a token may itself be a round trip, and blocking the SDK on it
- * would violate § 2.7.
+ * would violate § 2.7. A provider that throws an exception before answering could not answer: the fan stays identified and the SDK
+ * asks again later. To say so without throwing, register a [FastoryHostTokenResultProvider] instead.
  */
 public fun interface FastoryHostTokenProvider {
     public fun provideHostToken(completion: (String?) -> Unit)
+}
+
+/** What the host's provider answers when the SDK asks it for a fresh assertion (SPEC § 2.6.3). */
+public sealed interface FastoryHostTokenResult {
+    /** A fresh host JWT, which the SDK exchanges for a new session. A blank one reads as [Refused]. */
+    public class Token(public val jwt: String) : FastoryHostTokenResult {
+        override fun equals(other: Any?): Boolean = other is Token && other.jwt == jwt
+        override fun hashCode(): Int = jwt.hashCode()
+        override fun toString(): String = "Token"
+    }
+
+    /**
+     * The host cannot mint an assertion right now — no network, its backend out of reach. The fan
+     * stays identified, their activities stay queued, nothing is emitted, and the SDK asks again later.
+     */
+    public object Unavailable : FastoryHostTokenResult {
+        override fun toString(): String = "Unavailable"
+    }
+
+    /**
+     * The host no longer signs this fan in. The SDK signs the fan out with `identityRevoked`
+     * (`reason: expired`) and erases their activities.
+     */
+    public object Refused : FastoryHostTokenResult {
+        override fun toString(): String = "Refused"
+    }
+}
+
+/**
+ * Hands the SDK a fresh host assertion, or says why it cannot, when the SDK needs to renew a delegated
+ * session. Registered with [Fastory.setHostTokenResultProvider], called on the main thread, and
+ * answered once through `completion`. A provider that throws an exception before answering reads as
+ * [FastoryHostTokenResult.Unavailable].
+ */
+public fun interface FastoryHostTokenResultProvider {
+    public fun provideHostTokenResult(completion: (FastoryHostTokenResult) -> Unit)
 }
 
 public object Fastory {
@@ -132,9 +171,12 @@ public object Fastory {
     @Volatile
     private var delegatedOrigin: String? = null
 
-    /** Registered by [setHostTokenProvider]. `@Volatile` — a host may set it from any thread (§ 2.7). */
+    /**
+     * Registered by [setHostTokenProvider] or [setHostTokenResultProvider], which share it. `@Volatile`
+     * — a host may set it from any thread (§ 2.7).
+     */
     @Volatile
-    private var hostTokenProvider: FastoryHostTokenProvider? = null
+    private var hostTokenProvider: FastoryHostTokenResultProvider? = null
 
     /** Which delegated session the armed renewal belongs to, bumped on every adopt so a stale timer cannot fire against a newer session. UI-thread-confined. */
     private var renewalGeneration = 0
@@ -145,19 +187,23 @@ public object Fastory {
      */
     private const val RENEWAL_LEAD_MS = 120_000L
 
-    /**
-     * How long to wait before retrying a renewal that failed on the network (not a refusal). A fixed
-     * backoff rather than `exp`-based, so a lost connection retries steadily instead of spinning on an
-     * already-expired token.
-     */
-    private const val RENEWAL_RETRY_MS = 30_000L
+    private var renewalFailuresInARow = 0
 
     private val DEFAULT_SCHEDULE: (Long, Runnable) -> Unit = { delayMs, work ->
         Handler(Looper.getMainLooper()).postDelayed(work, delayMs)
     }
 
+    private val DEFAULT_OFF_MAIN_THREAD: (String) -> Unit = { function ->
+        val app = FastoryAppContext.application
+        if (app != null && app.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            throw IllegalStateException("Fastory.$function ran off the main thread")
+        }
+    }
+
     /** Schedules the renewal work. Seam for tests: a suite replaces it so no timer fires mid-run. */
     internal var renewalSchedule: (Long, Runnable) -> Unit = DEFAULT_SCHEDULE
+
+    internal var renewalJitterUnit: () -> Double = { Math.random() }
 
     /** Schedules the bound on the launch wait. Seam for tests, like [renewalSchedule]. */
     internal var launchBoundSchedule: (Long, Runnable) -> Unit = DEFAULT_SCHEDULE
@@ -231,9 +277,28 @@ public object Fastory {
      * must be renewed (SPEC § 2.6.3). Callable from any thread; null clears it. A `HostToken` fan
      * restored without a session is re-exchanged through it on the next main-thread turn, right after
      * the registration; otherwise it is consulted the next time a session nears expiry or a refresh
-     * is refused.
+     * is refused. A null answer signs the fan out. It replaces any provider registered with
+     * [setHostTokenResultProvider].
      */
     public fun setHostTokenProvider(provider: FastoryHostTokenProvider?) {
+        setHostTokenResultProvider(
+            provider?.let { tokenProvider ->
+                FastoryHostTokenResultProvider { completion ->
+                    tokenProvider.provideHostToken { token ->
+                        completion(if (token == null) FastoryHostTokenResult.Refused else FastoryHostTokenResult.Token(token))
+                    }
+                }
+            },
+        )
+    }
+
+    /**
+     * Registers the closure the SDK calls to obtain a fresh host assertion when a delegated session
+     * must be renewed (SPEC § 2.6.3), answering a token, `Unavailable` or `Refused`. Callable from any
+     * thread; null clears it. It replaces any provider registered with [setHostTokenProvider], and is
+     * consulted at the same moments.
+     */
+    public fun setHostTokenResultProvider(provider: FastoryHostTokenResultProvider?) {
         hostTokenProvider = provider
         if (provider == null) return
         val generation = sessionGeneration.get()
@@ -361,6 +426,15 @@ public object Fastory {
     private var erasuresRunning = 0
 
     /**
+     * Moved by every reset, so an erasure's bound or completion from before it counts nothing down
+     * after it. Main-thread-only.
+     */
+    private var erasureEpoch = 0
+
+    /** Taken by a replacing `configure` and by [storeAnswer], so the two never interleave. */
+    private val answerLock = Any()
+
+    /**
      * A reload of the surface on screen decided while an erasure still ran, done once the last one
      * ends: a page loaded inside an erasure's window would read the previous fan's cookies, or lose
      * the new fan's to it (SPEC § 7). Main-thread-only.
@@ -371,6 +445,18 @@ public object Fastory {
     private var identityReloads = 0
 
     internal var eraseWebsiteData: (List<String>, () -> Unit) -> Unit = FastoryWebsiteDataEraser::erase
+
+    /**
+     * Runs on the main thread as an `identify` answer is about to be stored. Seam for tests: a
+     * replacing `configure` called on another thread at that moment.
+     */
+    internal var answerWillLand: () -> Unit = {}
+
+    /**
+     * What a debuggable host does when state only the main thread may touch is reached from another
+     * thread. Seam for tests, which record it instead of throwing.
+     */
+    internal var offMainThread: (String) -> Unit = DEFAULT_OFF_MAIN_THREAD
 
     public fun configure(context: Context, config: FastoryConfig, listener: FastoryEventsListener? = null) {
         val appContext = context.applicationContext
@@ -410,15 +496,18 @@ public object Fastory {
         // invalidate on the first call — and a host may legitimately set the answer before
         // configuring, so revoking there would drop a value it never got to use.
         if (replacesConfiguration) {
-            sessionGeneration.incrementAndGet()
-            FastoryBridgeResponder.revokeAll()
             // The session was minted against the previous environment and workspace, so it must not
             // survive into the next one — same reason the standing answer it fed is revoked here. The
             // persisted identity and the refresh token were stamped under the previous configuration
-            // too, so they go with it.
-            identity = null
-            delegatedSessionToken = null
-            delegatedOrigin = null
+            // too, so they go with it. Under the lock [storeAnswer] takes: an answer this supersedes,
+            // stored on the main thread, is either refused or dropped here.
+            synchronized(answerLock) {
+                sessionGeneration.incrementAndGet()
+                FastoryBridgeResponder.revokeAll()
+                identity = null
+                delegatedSessionToken = null
+                delegatedOrigin = null
+            }
             FastoryIdentityPersistence.purge()
             letGoOfRefreshToken(previous)
             // The activities wait for their owner across a configure under the same key and
@@ -443,6 +532,7 @@ public object Fastory {
                 WorkspaceResolver.reset()
             }
             if (replacesConfiguration) {
+                resetRenewalBackoff()
                 renewalGeneration++
                 abandonRenewals()
                 endLaunchWait()
@@ -858,7 +948,8 @@ public object Fastory {
      * device's password manager.
      *
      * The pre-flight is the same as `HostToken`: a slug configuration carries no publishable key to
-     * prove the caller with, so the mode is unavailable (SPEC § 2.6.1, identity untouched). The
+     * prove the caller with, so the mode is unavailable (SPEC § 2.6.1, identity untouched). So is an
+     * application id the redirect cannot use as its scheme, refused before any browser opens. The
      * workspace is resolved first so a refused key fails before any browser opens. A dismissed
      * browser is `login_cancelled`; like every resolution failure, it lands the SDK on anonymous.
      */
@@ -870,6 +961,17 @@ public object Fastory {
         if (publishableKey == null) {
             callback?.invoke(
                 Result.failure(FastoryIdentifyException(FastoryIdentifyException.MODE_UNAVAILABLE)),
+            )
+            return
+        }
+        val declaredApplicationId =
+            WorkspaceResolver.applicationId ?: FastoryAppContext.application?.packageName
+        val redirectRefusal = declaredApplicationId?.let(FanLoginClient::redirectRefusal)
+        if (redirectRefusal != null) {
+            callback?.invoke(
+                Result.failure(
+                    FastoryIdentifyException(FastoryIdentifyException.INVALID_APPLICATION_ID, redirectRefusal),
+                ),
             )
             return
         }
@@ -977,7 +1079,11 @@ public object Fastory {
         // token is set right after, so a different fan is revoke-then-populate and the same fan is a
         // refresh.
         applyTransition(transition, config) {
-            Fastory.identity = resolved
+            answerWillLand()
+            if (!storeAnswer(resolved, session, origin, generation)) {
+                callback?.invoke(Result.success(resolved))
+                return@applyTransition
+            }
             adoptDelegatedSession(session, origin, config)
             // A fresh session stands behind the answer whether or not the fan changed, so a live game
             // re-reads it unconditionally (SPEC § 13.9.2).
@@ -990,22 +1096,39 @@ public object Fastory {
     }
 
     /**
-     * Records a freshly minted delegated session and everything that hangs off it: the token the hub
-     * hands off and the games read over the bridge, the identity kept across launches, a `FanId` fan's
-     * refresh token, and the renewal armed to fire before it expires. The one place all five are set,
-     * so a renewal and a first resolution leave the SDK in the same state.
+     * Stores an answer's fan and its session in one locked section, unless a call made after the one
+     * that started [generation] began: a replacing `configure` on another thread moves the generation
+     * under the same lock, so an answer it superseded never lands after it. The standing answer is set
+     * there too, so the `configure` revokes it whichever comes first.
      */
-    private fun adoptDelegatedSession(
+    private fun storeAnswer(
+        resolved: FastoryResolvedIdentity,
         session: FastoryDelegatedSession,
         origin: String,
-        config: FastoryConfig,
-    ) {
+        generation: Int,
+    ): Boolean = synchronized(answerLock) {
+        if (generation != sessionGeneration.get()) return false
+        Fastory.identity = resolved
         delegatedSessionToken = session.token
         delegatedOrigin = origin
         FastoryBridgeResponder.setReply(
             FastoryBridgeRequestType.USER_TOKEN,
             mapOf("token" to session.token),
         )
+        true
+    }
+
+    /**
+     * Records what hangs off a delegated session [storeAnswer] has just stored with its fan: the
+     * identity kept across launches, a `FanId` fan's refresh token, and the renewal armed to fire
+     * before it expires. A renewal and a first resolution both go through the two, so they leave the
+     * SDK in the same state.
+     */
+    private fun adoptDelegatedSession(
+        session: FastoryDelegatedSession,
+        origin: String,
+        config: FastoryConfig,
+    ) {
         Fastory.identity?.let { FastoryIdentityPersistence.save(it, config) }
         keepRefreshToken(session, config)
         armDelegatedRenewal(session.token)
@@ -1098,6 +1221,7 @@ public object Fastory {
      * keeps a stale timer — armed for a session already replaced — from firing against the new one.
      */
     private fun armDelegatedRenewal(token: String) {
+        resetRenewalBackoff()
         val generation = ++renewalGeneration
         val expiry = DelegatedSessionClient.expiryEpochMillis(token) ?: System.currentTimeMillis()
         val delay = (expiry - RENEWAL_LEAD_MS - System.currentTimeMillis()).coerceAtLeast(0)
@@ -1107,23 +1231,32 @@ public object Fastory {
     }
 
     /**
-     * Re-arms a renewal after [RENEWAL_RETRY_MS] when the last attempt failed on the network. The
-     * generation stamp keeps a stale retry off a session already replaced, and `renewDelegatedSessionNow`
-     * no-ops once the session is gone — so this is safe even after a logout in the meantime.
+     * Re-arms a renewal when the last attempt reached no verdict, on the delay [FastoryRenewalBackoff]
+     * draws for the failures in a row (SPEC § 2.6.3).
+     * The generation stamp keeps a stale retry off a session already replaced, and
+     * `renewDelegatedSessionNow` no-ops once the session is gone — so this is safe even after a logout
+     * in the meantime.
      */
-    private fun armDelegatedRenewalRetry() {
+    private fun armDelegatedRenewalRetry(retryAfterSeconds: Long? = null) {
+        renewalFailuresInARow++
+        val delay = FastoryRenewalBackoff.delayMs(renewalFailuresInARow, retryAfterSeconds, renewalJitterUnit())
         val generation = ++renewalGeneration
-        renewalSchedule(RENEWAL_RETRY_MS) {
+        renewalSchedule(delay) {
             if (renewalGeneration == generation) renewDelegatedSessionNow(null)
         }
+    }
+
+    private fun resetRenewalBackoff() {
+        renewalFailuresInARow = 0
     }
 
     /**
      * Renews the current delegated session (SPEC § 2.6.3). Tries the cheap path first —
      * `/embed/auth/refresh`, involving no one — and falls back to the mode's own credential only when
-     * the refresh is refused or there is no session to refresh: the stored refresh token for a `FanId`
+     * the refresh fails or there is no session to refresh: the stored refresh token for a `FanId`
      * fan, a fresh host assertion from the provider for a `HostToken` one — never the provider for a
-     * `FanId` fan.
+     * `FanId` fan. A refresh that reached no verdict for a `HostToken` fan with no provider has no
+     * credential to fall back to and refused nothing: the fan is kept and the retry armed.
      *
      * One renewal at a time: a call made while one is in flight waits for it, since rotation admits a
      * single successor and a second presentation would read as a replay.
@@ -1171,10 +1304,14 @@ public object Fastory {
                         // there, before the mode's credential is tried (SPEC § 14.3).
                         val status = (error as? FastoryIdentifyException)?.httpStatus
                         val serverPaced = status == 429 || (status != null && status in 500..599)
+                        val answer = RenewalAnswer.of(Result.failure<FastoryDelegatedSession>(error))
+                        val nothingElseRenews = identity?.mode != FastoryIdentityMode.FAN_ID && hostTokenProvider == null
                         if (renewalAskedByActivities && serverPaced) {
                             renewalPacedForActivities = true
-                            keepTheLifecyclesRetry()
+                            keepTheLifecyclesRetry((error as? FastoryIdentifyException)?.retryAfterSeconds)
                             finishRenewal()
+                        } else if (nothingElseRenews && answer is RenewalAnswer.Transient) {
+                            finishReexchange(answer, FastoryIdentityMode.HOST_TOKEN, origin, config, generation)
                         } else {
                             renewThroughModeCredential(config, generation)
                         }
@@ -1261,7 +1398,7 @@ public object Fastory {
             val answer = when (result) {
                 is FastoryRefreshGrantResult.Renewed -> RenewalAnswer.Renewed(result.session)
                 is FastoryRefreshGrantResult.Failed -> when (val outcome = result.outcome) {
-                    FastoryRefreshGrantOutcome.Transient -> RenewalAnswer.Transient(result.httpStatus)
+                    FastoryRefreshGrantOutcome.Transient -> RenewalAnswer.Transient(result.httpStatus, result.retryAfterSeconds)
                     is FastoryRefreshGrantOutcome.Refused ->
                         RenewalAnswer.Refused(FastoryIdentityRevocation(outcome.reason, outcome.code), result.httpStatus)
                 }
@@ -1273,8 +1410,9 @@ public object Fastory {
     /**
      * The refresh was refused, or there is no session to refresh, so the session itself is no longer
      * renewable. Ask the host for a fresh assertion and re-exchange it (fixture: refresh_refused). No
-     * provider, or a provider that hands back nothing, means the session lapses — revoked with
-     * `reason: expired`.
+     * provider, or a provider that refuses or hands back a blank token, means the session lapses —
+     * revoked with `reason: expired`. A provider that cannot answer right now, or throws before it
+     * answers, refused nothing; its first answer stands, and lands on a later turn of the main thread.
      */
     private fun reexchangeThroughProvider(config: FastoryConfig, generation: Int) {
         val origin = sessionOrigin(config)
@@ -1284,30 +1422,56 @@ public object Fastory {
             finishReexchange(lapsed, FastoryIdentityMode.HOST_TOKEN, origin, config, generation)
             return
         }
-        provider.provideHostToken { freshToken ->
-            onMainThread {
-                if (generation != sessionGeneration.get()) return@onMainThread
-                val jwt = freshToken?.trim()
-                if (jwt.isNullOrEmpty()) {
-                    finishReexchange(lapsed, FastoryIdentityMode.HOST_TOKEN, origin, config, generation)
-                    return@onMainThread
+        val answered = AtomicBoolean(false)
+        val answer = { providerAnswer: FastoryHostTokenResult ->
+            if (answered.compareAndSet(false, true)) {
+                Handler(Looper.getMainLooper()).post {
+                    landProviderAnswer(providerAnswer, lapsed, origin, config, generation)
                 }
-                WorkspaceResolver.whenResolved(config) { outcome ->
-                    when (outcome) {
-                        is WorkspaceResolver.Outcome.Failure ->
-                            finishReexchange(
-                                RenewalAnswer.of(Result.failure(FastoryIdentityExchangeClassifier.error(outcome.code))),
-                                FastoryIdentityMode.HOST_TOKEN, origin, config, generation,
-                            )
-                        is WorkspaceResolver.Outcome.Success ->
-                            DelegatedSessionClient.exchange(jwt, outcome.workspace.id, origin, config) { result ->
-                                finishReexchange(
-                                    RenewalAnswer.of(result),
-                                    FastoryIdentityMode.HOST_TOKEN, origin, config, generation,
-                                )
-                            }
+            }
+        }
+        try {
+            provider.provideHostTokenResult(answer)
+        } catch (error: Exception) {
+            answer(FastoryHostTokenResult.Unavailable)
+        }
+    }
+
+    private fun landProviderAnswer(
+        providerAnswer: FastoryHostTokenResult,
+        lapsed: RenewalAnswer,
+        origin: String,
+        config: FastoryConfig,
+        generation: Int,
+    ) {
+        if (generation != sessionGeneration.get()) return
+        val jwt = when (providerAnswer) {
+            FastoryHostTokenResult.Unavailable -> {
+                finishReexchange(RenewalAnswer.Transient(), FastoryIdentityMode.HOST_TOKEN, origin, config, generation)
+                return
+            }
+            FastoryHostTokenResult.Refused -> ""
+            is FastoryHostTokenResult.Token -> providerAnswer.jwt.trim()
+        }
+        if (jwt.isEmpty()) {
+            finishReexchange(lapsed, FastoryIdentityMode.HOST_TOKEN, origin, config, generation)
+            return
+        }
+        WorkspaceResolver.rearmAfterNoVerdict()
+        WorkspaceResolver.whenResolved(config) { outcome ->
+            when (outcome) {
+                is WorkspaceResolver.Outcome.Failure ->
+                    finishReexchange(
+                        RenewalAnswer.of(outcome),
+                        FastoryIdentityMode.HOST_TOKEN, origin, config, generation,
+                    )
+                is WorkspaceResolver.Outcome.Success ->
+                    DelegatedSessionClient.exchange(jwt, outcome.workspace.id, origin, config) { result ->
+                        finishReexchange(
+                            RenewalAnswer.of(result),
+                            FastoryIdentityMode.HOST_TOKEN, origin, config, generation,
+                        )
                     }
-                }
             }
         }
     }
@@ -1318,9 +1482,10 @@ public object Fastory {
      */
     private sealed class RenewalAnswer {
         open val httpStatus: Int? get() = null
+        open val retryAfterSeconds: Long? get() = null
 
         /** A `429` or a `5xx`: the server asked for time rather than refusing anything. */
-        val serverPaced: Boolean get() = httpStatus.let { it == 429 || (it != null && it in 500..599) }
+        val serverPaced: Boolean get() = isServerPaced(httpStatus)
 
         class Renewed(val session: FastoryDelegatedSession) : RenewalAnswer()
 
@@ -1330,24 +1495,43 @@ public object Fastory {
         ) : RenewalAnswer()
 
         /** No verdict was reached: nothing was refused. */
-        class Transient(override val httpStatus: Int? = null) : RenewalAnswer()
+        class Transient(
+            override val httpStatus: Int? = null,
+            override val retryAfterSeconds: Long? = null,
+        ) : RenewalAnswer()
+
+        object Withheld : RenewalAnswer()
 
         companion object {
-            /** A re-exchange refused by the API is a refusal; anything else it failed on reached no verdict. */
+            fun isServerPaced(status: Int?): Boolean = status == 429 || (status != null && status in 500..599)
+
+            /**
+             * A re-exchange refused by the API is a refusal. One answered `429` or `5xx` reached no
+             * verdict, like anything else it failed on, as a refresh grant's answer (SPEC § 2.6.3).
+             */
             fun of(exchange: Result<FastoryDelegatedSession>): RenewalAnswer = exchange.fold(
                 onSuccess = { Renewed(it) },
                 onFailure = { error ->
                     val exception = error as? FastoryIdentifyException
-                    if (exception?.code == FastoryIdentifyException.REJECTED) {
+                    if (exception?.code == FastoryIdentifyException.REJECTED && !isServerPaced(exception.httpStatus)) {
                         Refused(
                             FastoryIdentityRevocation(FastoryRevocationReason.REJECTED, exception.detailsCode),
                             exception.httpStatus,
                         )
                     } else {
-                        Transient(exception?.httpStatus)
+                        Transient(exception?.httpStatus, exception?.retryAfterSeconds)
                     }
                 },
             )
+
+            fun of(bootstrap: WorkspaceResolver.Outcome.Failure): RenewalAnswer =
+                if (bootstrap.reachedNoVerdict) {
+                    Transient(bootstrap.httpStatus, bootstrap.retryAfterSeconds)
+                } else if (bootstrap.code == FastoryLoadFailureClassifier.RATE_LIMITED_CODE || bootstrap.httpStatus == 429) {
+                    Withheld
+                } else {
+                    of(Result.failure(FastoryIdentityExchangeClassifier.error(bootstrap.code)))
+                }
         }
     }
 
@@ -1369,13 +1553,12 @@ public object Fastory {
         // A renewal an attempt to send activities asked for, which the server answered with a `429`
         // or a `5xx`, is paced like the same answer to that attempt's request: no one is signed out,
         // and the activities wait (SPEC § 14.3). Their own timer asks again once the server's delay
-        // has run; a retry armed here would ask sooner, and read that answer as a refusal. Every
-        // other renewal keeps its own reading.
+        // has run; a retry armed here would ask sooner. Every other renewal keeps its own reading.
         if (answer !is RenewalAnswer.Renewed && answer.serverPaced) {
             // The activities waiting on this renewal hold their triggers, whoever asked for it.
             renewalPacedForActivities = true
             if (renewalAskedByActivities) {
-                keepTheLifecyclesRetry()
+                keepTheLifecyclesRetry(answer.retryAfterSeconds)
                 finishRenewal()
                 return
             }
@@ -1388,7 +1571,7 @@ public object Fastory {
                 FastoryActivities.identityResolved(resolved, config)
                 swapRefreshToken(null)
                 applyTransition(transition, config) {
-                    Fastory.identity = resolved
+                    if (!storeAnswer(resolved, session, origin, generation)) return@applyTransition
                     adoptDelegatedSession(session, origin, config)
                     // A renewal through the credential is a fresh session whether or not the fan
                     // changed, so the live game re-reads it unconditionally (SPEC § 13.9).
@@ -1400,11 +1583,12 @@ public object Fastory {
                 }
             }
             is RenewalAnswer.Refused -> revokeDelegatedSession(answer.revocation, config) { finishRenewal() }
+            RenewalAnswer.Withheld -> finishRenewal()
             is RenewalAnswer.Transient -> {
                 // A failure that refused nothing keeps the identity and re-arms a bounded retry rather
                 // than signing a fan out over a lost connection — the timer that fired this renewal is
                 // spent, so without this the session would stay identified but never renew again.
-                armDelegatedRenewalRetry()
+                armDelegatedRenewalRetry(answer.retryAfterSeconds)
                 finishRenewal()
             }
         }
@@ -1475,8 +1659,8 @@ public object Fastory {
      * meanwhile and joined it, a retry is armed for the lifecycle, which then runs later under the
      * lifecycle's own reading.
      */
-    private fun keepTheLifecyclesRetry() {
-        if (renewalJoinedByLifecycle) armDelegatedRenewalRetry()
+    private fun keepTheLifecyclesRetry(retryAfterSeconds: Long? = null) {
+        if (renewalJoinedByLifecycle) armDelegatedRenewalRetry(retryAfterSeconds)
     }
 
     /**
@@ -1728,6 +1912,7 @@ public object Fastory {
         FastoryIdentityPersistence.purge()
         letGoOfRefreshToken(config)
         // Bumping the generation is the disarm: the pending timer's guard no longer matches.
+        resetRenewalBackoff()
         renewalGeneration++
     }
 
@@ -1873,7 +2058,7 @@ public object Fastory {
      * The surface on screen reloads once [then] has run and the erasure has completed, so it loads
      * under that session, never under the previous fan's cookies (SPEC § 7).
      */
-    private fun applyTransition(
+    internal fun applyTransition(
         transition: FastoryIdentityTransition,
         config: FastoryConfig?,
         then: () -> Unit,
@@ -1886,28 +2071,34 @@ public object Fastory {
         }
         val fanBefore = identity?.fanId
         var pending = 1
+        var erased = false
         fun settle() {
-            if (--pending == 0) reloadPresentedHubIfTheFanChanged(fanBefore)
+            if (--pending == 0) reloadPresentedSurface(fanBefore, erased)
         }
         if (transition.erasesStorage && config != null) {
+            erased = true
             identityGeneration++
             pageGeneration++
             // All of them were built before this transition, so they hold the previous fan's
             // rendered page.
             discardWarmPages()
             pending++
+            requireMainThread("applyTransition")
             // Counted once, by whichever ends it first, the erasure's completion or its bound; both
             // run on the main thread. A [Runnable] posted by [erasureBoundSchedule] cannot be
-            // withdrawn, so a bound that comes after the completion finds nothing left to count.
+            // withdrawn, so a bound that comes after the completion, or after a reset, finds nothing
+            // left to count.
+            val epoch = erasureEpoch
             var counted = true
             fun stopCounting() {
-                if (!counted) return
+                if (!counted || epoch != erasureEpoch) return
                 counted = false
                 erasuresRunning--
             }
             var reloadsAtBound: Int? = null
             erasuresRunning++
             erasureBoundSchedule(ERASURE_BOUND_MS) {
+                if (epoch != erasureEpoch) return@erasureBoundSchedule
                 reloadsAtBound = identityReloads
                 stopCounting()
                 reloadIfOwed()
@@ -1919,7 +2110,7 @@ public object Fastory {
                 pageGeneration++
                 // A reload let through once the bound passed ran inside this erasure, which may
                 // have removed the session that page adopted. The transition has already landed,
-                // so `settle` sees no change of fan when the same one is still in force.
+                // so with no fan in force `settle` sees no change and reloads nothing for it.
                 if (reloadsAtBound.let { it != null && it != identityReloads }) reloadOwed = true
                 settle()
             }
@@ -1930,26 +2121,34 @@ public object Fastory {
 
     /**
      * The surface on screen, hub or panel, follows the identified fan (SPEC § 2.6.1, § 7): it
-     * reloads when the transition changed *which* fan is identified, and only then — the hub
-     * through the session handoff [resolveHub] mints, the panel on the address it was opened at,
-     * whose page asks the bridge for the session again. Anonymous and not identified both carry no
-     * `fanId`, so moving between them reloads nothing, and neither does the same fan identified
-     * again or renewed. A game learns the change from the session-change signal.
+     * reloads when the transition changed *which* fan is identified, or when its erasure removed the
+     * web data of a fan still identified once it ends, whatever the mode — the same fan reached in
+     * another mode, or identified again while a sign-out erased — and only then: the hub through the
+     * session handoff [resolveHub] mints, the panel on the address it was opened at, whose page asks
+     * the bridge for the session again. Anonymous and not identified both carry no `fanId`, so
+     * moving between them reloads nothing, and neither does the same fan identified again in the
+     * same mode or renewed, which erase nothing. A game learns the change from the session-change
+     * signal.
      *
      * A reload decided while another erasure still runs waits for it, and the surface reloads once,
      * when the last erasure ends.
      */
-    private fun reloadPresentedHubIfTheFanChanged(fanBefore: String?) {
-        if (identity?.fanId != fanBefore) reloadOwed = true
+    private fun reloadPresentedSurface(fanBefore: String?, erased: Boolean) {
+        if (identity?.fanId != fanBefore || (erased && identity?.fanId != null)) reloadOwed = true
         reloadIfOwed()
     }
 
-    private fun reloadIfOwed() {
+    internal fun reloadIfOwed() {
+        requireMainThread("reloadIfOwed")
         if (!reloadOwed || erasuresRunning > 0) return
         reloadOwed = false
         val surface = presentedSurfaceRef?.get() as? FastoryHubActivity ?: return
         identityReloads++
         surface.reloadAfterIdentityChange()
+    }
+
+    private fun requireMainThread(function: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) offMainThread(function)
     }
 
     private fun onMainThread(block: () -> Unit) {
@@ -2097,6 +2296,7 @@ public object Fastory {
         delegatedOrigin = null
         identityGeneration = 0
         pageGeneration = 0
+        erasureEpoch++
         erasuresRunning = 0
         reloadOwed = false
         identityReloads = 0
@@ -2125,6 +2325,8 @@ public object Fastory {
         launchBoundSerial++
         launchHubWaiters.clear()
         renewalSchedule = DEFAULT_SCHEDULE
+        renewalJitterUnit = { 0.0 }
+        resetRenewalBackoff()
         launchBoundSchedule = DEFAULT_SCHEDULE
         erasureBoundSchedule = DEFAULT_SCHEDULE
         discardWarmPages()
@@ -2137,6 +2339,8 @@ public object Fastory {
         hostIsOnScreen = DEFAULT_HOST_IS_ON_SCREEN
         whenHostComesOnScreen = DEFAULT_WHEN_HOST_COMES_ON_SCREEN
         eraseWebsiteData = FastoryWebsiteDataEraser::erase
+        answerWillLand = {}
+        offMainThread = DEFAULT_OFF_MAIN_THREAD
         hostObserverArmed = false
         WorkspaceResolver.reset()
         WorkspaceResolver.performRequest = WorkspaceResolver.DEFAULT_PERFORM_REQUEST
@@ -2638,4 +2842,32 @@ public object Fastory {
             }
         })
     }
+}
+
+/**
+ * The delays of a renewal retry (SPEC § 2.6.3): 30 seconds after the first attempt that reached no
+ * verdict, doubled after each one that follows, never above 5 minutes, drawn up to a fifth shorter so
+ * that devices behind one address do not come back at the same second. A `Retry-After` in seconds is
+ * a floor, read up to an hour and drawn up to a fifth longer for the same reason.
+ */
+internal object FastoryRenewalBackoff {
+    const val FIRST_DELAY_MS = 30_000L
+    const val MAX_DELAY_MS = 300_000L
+    const val MAX_RETRY_AFTER_SECONDS = 3_600L
+    const val JITTER = 0.2
+
+    /** [unit] is drawn in [0, 1]; 0 gives the delay itself, 1 the widest spread. */
+    fun delayMs(failuresInARow: Int, retryAfterSeconds: Long?, unit: Double): Long {
+        val spread = unit.coerceIn(0.0, 1.0)
+        var nominal = FIRST_DELAY_MS
+        repeat((failuresInARow - 1).coerceAtLeast(0)) {
+            nominal = (nominal * 2).coerceAtMost(MAX_DELAY_MS)
+        }
+        val drawn = (nominal * (1 - JITTER * spread)).toLong()
+        if (retryAfterSeconds == null) return drawn
+        return maxOf(drawn, (retryAfterSeconds.coerceAtMost(MAX_RETRY_AFTER_SECONDS) * 1_000.0 * (1 + JITTER * spread)).toLong())
+    }
+
+    /** A `Retry-After` given in seconds. An HTTP date is not read: it would trust the device's clock. */
+    fun seconds(header: String?): Long? = header?.trim()?.toLongOrNull()?.takeIf { it >= 0 }
 }

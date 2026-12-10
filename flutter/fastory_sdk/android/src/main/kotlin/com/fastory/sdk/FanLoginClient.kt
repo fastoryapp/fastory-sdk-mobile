@@ -5,6 +5,7 @@ import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
@@ -16,6 +17,7 @@ import net.openid.appauth.AuthorizationResponse
 import net.openid.appauth.AuthorizationService
 import net.openid.appauth.AuthorizationServiceConfiguration
 import net.openid.appauth.ResponseTypeValues
+import java.util.Locale
 
 /**
  * What the system-browser leg of `identify(FanId)` needs to start: where to send the fan, which
@@ -57,6 +59,50 @@ internal object FanLoginClient {
         clientId = requireNotNull(config.publishableKey),
         redirectUri = "$applicationId://fastory/callback",
     )
+
+    /**
+     * Why [applicationId] cannot bring the login back to the app, or null when it can. The login page
+     * rebuilds the redirect as a URL, which refuses `_` in a scheme and lowercases one, and Android
+     * matches an intent's scheme case-sensitively: an identifier holding `_` never comes back, and any
+     * other comes back only to an app that declares its lowercased form as a scheme. Without an
+     * application context the declaration cannot be read: an uppercase identifier, whose lowercased
+     * scheme needs a declaration of its own, is still refused, and any other proceeds.
+     */
+    fun redirectRefusal(applicationId: String): String? {
+        val lowercased = applicationId.lowercase(Locale.ROOT)
+        if (!REDIRECT_SCHEME.matches(lowercased)) {
+            return "The application id \"$applicationId\" cannot bring the fanId login back to the app: " +
+                "on Android it must hold no underscore. Use an application id without one; support for " +
+                "such ids is planned."
+        }
+        val declared = declaresCallback("$lowercased://fastory/callback")
+        return when {
+            declared == true -> null
+            lowercased != applicationId ->
+                "The application id \"$applicationId\" holds an uppercase letter, and the browser brings " +
+                    "the fanId login back on its lowercased scheme, which the app must declare. Set the " +
+                    "appAuthRedirectScheme manifest placeholder to \"$lowercased\"."
+            declared == false ->
+                "The application id \"$applicationId\" is the scheme the browser brings the fanId login " +
+                    "back on, and the app does not declare it; a build variant with an applicationIdSuffix " +
+                    "whose placeholder was set without the suffix is the usual cause. Set the " +
+                    "appAuthRedirectScheme manifest placeholder to \"$lowercased\" for this build."
+            else -> null
+        }
+    }
+
+    private fun declaresCallback(uri: String): Boolean? {
+        val context = FastoryAppContext.application ?: return null
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri))
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+            .setPackage(context.packageName)
+        @Suppress("DEPRECATION")
+        return context.packageManager
+            .queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            .any { it.activityInfo?.exported == true }
+    }
+
+    private val REDIRECT_SCHEME = Regex("[a-z][a-z0-9+.-]*")
 
     private val handler = Handler(Looper.getMainLooper())
 

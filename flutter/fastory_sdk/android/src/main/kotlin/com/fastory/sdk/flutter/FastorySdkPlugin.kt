@@ -2,6 +2,8 @@ package com.fastory.sdk.flutter
 
 import android.app.Activity
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import com.fastory.sdk.Fastory
 import com.fastory.sdk.FastoryActivityException
 import com.fastory.sdk.FastoryActivityNotCredited
@@ -10,7 +12,8 @@ import com.fastory.sdk.FastoryBridgeResponder
 import com.fastory.sdk.FastoryConfig
 import com.fastory.sdk.FastoryEnvironment
 import com.fastory.sdk.FastoryEventsListener
-import com.fastory.sdk.FastoryHostTokenProvider
+import com.fastory.sdk.FastoryHostTokenResult
+import com.fastory.sdk.FastoryHostTokenResultProvider
 import com.fastory.sdk.FastoryIdentifyException
 import com.fastory.sdk.FastoryIdentity
 import com.fastory.sdk.FastoryIdentityMode
@@ -24,6 +27,7 @@ import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.atomic.AtomicBoolean
 
 class FastorySdkPlugin :
     FlutterPlugin,
@@ -144,36 +148,33 @@ class FastorySdkPlugin :
     private fun setHostTokenProvider(call: MethodCall, result: MethodChannel.Result) {
         val hasProvider = call.argument<Boolean>("hasProvider") ?: false
         if (!hasProvider) {
-            Fastory.setHostTokenProvider(null)
+            Fastory.setHostTokenResultProvider(null)
             result.success(null)
             return
         }
-        Fastory.setHostTokenProvider(
-            FastoryHostTokenProvider { completion ->
+        Fastory.setHostTokenResultProvider(
+            FastoryHostTokenResultProvider { completion ->
                 val channel = methodChannel
                 if (channel == null) {
-                    completion(null)
-                    return@FastoryHostTokenProvider
+                    completion(FastoryHostTokenResult.Refused)
+                    return@FastoryHostTokenResultProvider
                 }
-                // Answer once, whichever comes first: Dart's reply or the deadline. A host that never
-                // completes its provider must not stall the renewal forever (SPEC § 5.2) — the timeout
-                // hands back null, and the core then revokes with `expired`. A non-string answer (null,
-                // an error, no handler) is likewise "no token".
-                val answered = java.util.concurrent.atomic.AtomicBoolean(false)
-                fun answer(token: String?) {
-                    if (answered.compareAndSet(false, true)) completion(token)
+                val answered = AtomicBoolean(false)
+                fun answer(hostTokenResult: FastoryHostTokenResult) {
+                    if (answered.compareAndSet(false, true)) completion(hostTokenResult)
                 }
                 channel.invokeMethod(
                     "requestHostToken",
                     null,
                     object : MethodChannel.Result {
-                        override fun success(response: Any?) = answer(response as? String)
-                        override fun error(code: String, message: String?, details: Any?) = answer(null)
-                        override fun notImplemented() = answer(null)
+                        override fun success(response: Any?) = answer(hostTokenResult(response))
+                        override fun error(code: String, message: String?, details: Any?) =
+                            answer(FastoryHostTokenResult.Unavailable)
+                        override fun notImplemented() = answer(FastoryHostTokenResult.Unavailable)
                     },
                 )
-                android.os.Handler(android.os.Looper.getMainLooper())
-                    .postDelayed({ answer(null) }, HOST_TOKEN_REQUEST_TIMEOUT_MS)
+                Handler(Looper.getMainLooper())
+                    .postDelayed({ answer(FastoryHostTokenResult.Unavailable) }, HOST_TOKEN_REQUEST_TIMEOUT_MS)
             },
         )
         result.success(null)
@@ -385,8 +386,15 @@ class FastorySdkPlugin :
     }
 
     private companion object {
-        /** How long the SDK waits for a host's `requestHostToken` answer before treating it as "no token". */
+        /** How long the SDK waits for a host's `requestHostToken` answer before treating it as unavailable. */
         const val HOST_TOKEN_REQUEST_TIMEOUT_MS = 15_000L
+
+        internal fun hostTokenResult(response: Any?): FastoryHostTokenResult = when {
+            response is String -> FastoryHostTokenResult.Token(response)
+            response is Map<*, *> && response["unavailable"] == true -> FastoryHostTokenResult.Unavailable
+            else -> FastoryHostTokenResult.Refused
+        }
+
         const val INVALID_PAYLOAD = "invalid_bridge_reply_payload"
         val REFUSED_METADATA: Map<String, Any?> = mapOf("" to Double.NaN)
         const val INVALID_PAYLOAD_MESSAGE =

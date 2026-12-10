@@ -20,7 +20,7 @@ editing a source file.
 | **Hub** | `openGames()`, `close()`, and a toggle that fires `close()` 3 s after opening | The hub covers the screen, so `close()` is only observable when armed first |
 | **Membership** | `openMembership()`, the same call the Members entry makes, plus `openMembership(sequenceId)` on a named sequence | Both need a publishable key; the named-sequence control is disabled until `FASTORY_MEMBERSHIP_SEQUENCE_ID` is set, and `close()` in *Hub* dismisses whichever surface is showing |
 | **Appearance** | the `theme` hint, switchable at runtime | Switching re-runs `configure()`; the web side does not read the hint yet |
-| **Identity** | the three `identify` modes, `logout`, `setHostTokenProvider` and `trackActivity` | All three modes are live. `anonymous` resolves at once. `fanId` opens the Fastory login in the system browser and comes back resolved, or with `login_cancelled` when the fan dismisses it; kill the app and launch it again, and Games and Members open signed in as that fan with no browser — the log shows no new `identityResolved`, since nothing was resolved again — until `logout` signs them out. `hostToken` sends a sample assertion signed by nobody, so the exchange refuses it with `identify_rejected`; an assertion your backend signs resolves. `fanId` and `hostToken` need a publishable key: on the placeholder slug both answer `identify_mode_unavailable`. `trackActivity()` declares a sample activity, `article_read`, for the identified fan, and answers `fan_not_identified` while there is none; an activity that earns no star comes back as `FastoryActivityNotCredited`, logged with its reason |
+| **Identity** | the three `identify` modes, `logout`, `setHostTokenProvider`, `setHostTokenResultProvider` (a provider answering unavailable) and `trackActivity` | All three modes are live. `anonymous` resolves at once. `fanId` opens the Fastory login in the system browser and comes back resolved, or with `login_cancelled` when the fan dismisses it — except on Android with the runner `flutter create` writes, whose application id `com.fastory.example.fastory_sdk_example` holds an underscore the login cannot return to: there `fanId` answers `invalid_application_id` at once, as it would in any app with such an id, and to try the sign-in you set, in `android/app/build.gradle`, an application id without an underscore that your publishable key allows; kill the app and launch it again, and Games and Members open signed in as that fan with no browser — the log shows no new `identityResolved`, since nothing was resolved again — until `logout` signs them out. `hostToken` sends a sample assertion signed by nobody, so the exchange refuses it with `identify_rejected`; an assertion your backend signs, set as `FASTORY_HOST_TOKEN`, resolves. `fanId` and `hostToken` need a publishable key: on the placeholder slug both answer `identify_mode_unavailable`. `trackActivity()` declares a sample activity, `article_read`, for the identified fan, and answers `fan_not_identified` while there is none; an activity that earns no star comes back as `FastoryActivityNotCredited`, logged with its reason |
 | **Bridge reply** | the standing answer the SDK would give a game asking for the fan right now — the token `setBridgeReply` set, `fan session — set by the SDK` once `fanId` or `hostToken` resolves, or none — editable | Set it *before* opening the hub: the game asks while it boots. The SDK sets and drops it too — `logout()`, a change of fan, an `identify` that fails past its pre-flight checks, `FastoryIdentityRevoked` and a replacing `configure()` drop it — and nothing reads it back, so the row follows those points and the log shows each change. The SDK never hands the fan's session token to the host, so the row names it rather than shows it. Two changes it cannot follow: while a fan is signed in, each renewal of their session puts the session back without telling the host, so a value set or cleared here lasts only until the next one; and a fan restored at launch is not visible from Dart, so the row cannot show the session the SDK sets for them, nor that an anonymous `identify` signing them out drops a value set here |
 | **Last message** | the most recent message received from web content | A Fanzone posting `fastory:ready` lands here. The example sets `handlesLoginRequests`, so a sign-in entry tapped in the hub, the panel or a game sends `fastory:login-requested`, and a sign-out entry `fastory:logout-requested`: both land here too. A Flutter dialog would draw under the hub or the panel, which are native screens, so the example first calls `close()`, then shows a dialog offering the `identify` modes of *Identity*, or asking to *Sign the fan out*, then reopens the surface the fan was on — the hub, or the panel on the same sequence. Pick a mode and the fan comes back signed in; only *Sign out* calls `logout()`, and they come back signed out; cancel and they come back as they were, with no `identify` or `logout()` |
 | **Last error** | the most recent failure, as its machine-readable code | The code is what a host branches on, so the code is what is shown |
@@ -72,8 +72,22 @@ Then three mandatory tweaks — the second one only with CocoaPods:
 
    ```
    minSdk = 24
-   manifestPlaceholders += [appAuthRedirectScheme: applicationId]
    ```
+
+   and, at the end of the file, the placeholder derived from each build's application id:
+
+   ```groovy
+   androidComponents {
+     onVariants(selector().all()) { variant ->
+       variant.manifestPlaceholders.put(
+         "appAuthRedirectScheme",
+         variant.applicationId.map { it.toLowerCase(Locale.ROOT) }
+       )
+     }
+   }
+   ```
+
+   In `build.gradle.kts`, add `import java.util.Locale` and write `it.lowercase(Locale.ROOT)`.
 
 2. **iOS, with CocoaPods** — with Swift Package Manager disabled, Flutter writes an `ios/Podfile`:
    uncomment and pin the platform. With Swift Package Manager there is no Podfile and nothing to
@@ -123,6 +137,10 @@ console shows the refusal instead of crashing.
 *Membership* section gains a control that opens the panel on it; leave it empty and that control
 stays disabled, saying so on its own label. The panel's default screen is what the plain
 `openMembership` control opens either way.
+
+`FASTORY_HOST_TOKEN` is optional as well. It holds an assertion your backend signed, which the
+console's `hostToken` controls send instead of the unsigned sample, so the exchange can resolve a
+fan. It is single-use and short-lived: sign it just before running.
 
 ## Run
 

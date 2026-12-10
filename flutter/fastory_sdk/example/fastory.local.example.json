@@ -9,5 +9,7 @@
   "_locale": "Optional: a BCP 47 locale (`fr`, `es`) forwarded to the hub, and the language of the SDK's own error view when none of the device's languages is one it carries. Left empty, nothing is sent.",
   "FASTORY_LOCALE": "",
   "_membershipSequenceId": "Optional. Names one of the workspace sequences, and the SDK tab's Membership section gets a control that opens the panel on it. Leave it empty and that control is disabled — the panel opens on its default screen, which the first control already does.",
-  "FASTORY_MEMBERSHIP_SEQUENCE_ID": ""
+  "FASTORY_MEMBERSHIP_SEQUENCE_ID": "",
+  "_hostToken": "Optional. A hostToken assertion your backend signed, which the console's hostToken controls send instead of the built-in unsigned sample. It is single-use and short-lived: sign it just before running. Leave it empty and the sample is sent, which the exchange refuses.",
+  "FASTORY_HOST_TOKEN": ""
 }

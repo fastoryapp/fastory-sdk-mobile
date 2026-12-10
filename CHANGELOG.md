@@ -4,6 +4,137 @@ All notable changes to the Fastory Mobile SDK are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · Versioning: [SemVer](https://semver.org),
 tags `sdk-vX.Y.Z`.
 
+## 0.6.1
+
+A fan you identified with a host token now stays signed in when your provider or our servers cannot
+answer right now: your provider can say so, and the SDK tries again later on a growing delay. On
+Android, `FastoryFanId` refuses at once an application id the sign-in cannot return to; the iOS SDK
+ships its own privacy manifest; and the integration guide gains a store submission checklist.
+
+### Added
+
+- **A store submission checklist in the integration guide.** *Store submission checklist* in
+  `README.md` at the repository root lists what the SDK brings to your app's review on the App Store
+  and Google Play: the data it handles, for your privacy label and data safety form, what its
+  privacy manifest declares, its permissions and network hosts, the sign-in redirect, its WebViews
+  and cookies, and its R8 rule.
+- **A privacy manifest in the iOS SDK.** The SDK now ships its own `PrivacyInfo.xcprivacy`, through
+  Swift Package Manager and CocoaPods alike: your app's privacy manifest no longer needs to declare
+  the SDK's use of `UserDefaults`; keep any entry your app needs for its own use. The manifest
+  declares that API with the reason `CA92.1`, and two collected data types linked to the fan, for
+  your app's functionality and not for tracking: a user ID and product interaction. The data you
+  put in an activity's metadata and the claims your host token carries, such as a verified email,
+  stay yours to declare.
+- **A host token provider can say it cannot answer right now.** `setHostTokenResultProvider`
+  registers a provider that answers with a `FastoryHostTokenResult`: a token, `unavailable` when it
+  cannot get one right now (no network, your backend down), or `refused` when the fan is no longer
+  signed in to your app. `unavailable` keeps a fan you identified with a host token signed in, with
+  their activities queued, emits nothing, and the SDK asks again later; `refused` signs the fan out
+  with `identityRevoked` and the reason `expired`. It shares the slot of `setHostTokenProvider`:
+  registering either replaces the other. A printed answer names its case, never the token.
+
+### Changed
+
+- **A renewal that the server or your provider could not answer now backs off.** When a fan's
+  session could not be renewed because our servers did not answer, answered the sign-in exchange
+  with a `429` or a `5xx`, or answered the exchange of your publishable key with a `5xx`, or your
+  provider answered `unavailable`, the SDK tries again after 30 seconds, then twice as long after
+  each attempt that fails the same way, up to 5 minutes, and not before a `Retry-After` of up to an
+  hour the server sent. Before, it tried again every 30 seconds whatever the server
+  answered. Many devices behind one network address, as in a stadium, no longer come back
+  together.
+- **A host token provider that throws or times out no longer signs the fan out.** A provider that
+  throws before answering (Android, Flutter), and on Flutter a provider whose answer fails to cross
+  to the native side or does not arrive within 15 seconds, now answers `unavailable`: the fan stays
+  signed in and the SDK asks again later. Only a provider's first answer counts. Before, on Flutter each
+  signed the fan out with the reason `expired` and erased their queued activities, and on Android an
+  exception a provider threw synchronously crashed the app. A provider that means "this fan is
+  signed out" must return `null` from `setHostTokenProvider`, or `refused` from
+  `setHostTokenResultProvider`.
+- **On iOS, a revocation under way when you call `logout()`, `identify` or `configure()` is still
+  reported.** When the SDK revoked a fan's session and your app called `logout()`, `identify`, or
+  `configure()` with a different configuration, before the SDK had finished erasing that fan's web
+  data, the host never got `identityRevoked`. It now arrives, once, before anything that call
+  announces, as on Android. `logout()` itself still emits nothing.
+- **On Android, `FastoryFanId` now fails at once when the sign-in could not come back to your app**,
+  with the new code `invalid_application_id`, before any browser opens; the fan you had stays signed
+  in, or anonymous, as before the call. Until now the sign-in opened and never came back: the browser
+  stayed on its loading screen, and `identify` ended with `login_cancelled` minutes later. Your
+  application id is the sign-in's return scheme, which the sign-in page lowercases and cannot use at
+  all with an underscore (`_`):
+  - with an underscore, use an application id without one to sign fans in with `FastoryFanId`.
+    `flutter create` gives one to every project whose name has one, for example `com.example.my_app`.
+    Support for such ids is planned;
+  - otherwise, declare the `appAuthRedirectScheme` placeholder as the lowercased id each build runs
+    under, its `applicationIdSuffix` included: *Requirements* in `README.md` has the Gradle block.
+    An uppercase letter left as it is, or a debug build's `.debug` missing from a placeholder set in
+    `defaultConfig`, now gets this error instead of a sign-in that never returns. If your
+    placeholder already matched, nothing changes for you.
+
+  The error message says which case applies. The other modes, and iOS, are not affected.
+
+- **On Android, an answer with no body to a sign-in exchange is read from its status, as on iOS.**
+  A `4xx` other than `429` with no body to a host token renewal now signs the fan out with the reason
+  `rejected`, and `identify`, with a host token or with `FastoryFanId()`, now fails with
+  `identify_rejected` on any answer other than a `2xx`, body or not. Before, such an answer read as a
+  network failure.
+
+### Fixed
+
+- **Install steps in the integration guide.** The Swift Package Manager manifest example now names
+  the `FastorySDK` product in your target, without which `import FastorySDK` does not resolve, and
+  declares iOS 15; the Flutter install now says that Android needs the `appAuthRedirectScheme`
+  placeholder before the app builds; and the method table and the plugin's channel list now include
+  `trackActivity`.
+- **A `hostToken` fan is no longer signed out when the server is briefly busy.** When the SDK
+  renewed the session of a fan you identified with a host token and the server answered `429` or a
+  `5xx` to the exchange of your provider's token, the fan was signed out, with an `identityRevoked`
+  event whose reason was `rejected`, and the activities they had declared were erased. Such an
+  answer now keeps the fan identified and their activities queued, emits nothing, and the SDK tries
+  again later, as it already did when the exchange got no answer, and for a fan signed in with
+  `fanId`. Any other `4xx` still revokes the fan as before.
+- **A `hostToken` fan restored at launch is no longer signed out when the server is busy.** Before
+  renewing that fan's session, the SDK exchanges your publishable key for its workspace. When that
+  exchange got a `5xx` or a `429`, the fan was signed out with the reason `rejected` and
+  their activities were erased; and when it got no answer, the SDK kept the fan but reused that
+  failure until the next launch, so their session never came back meanwhile. A `5xx` or no answer
+  now keeps the fan identified with their activities queued, and the SDK exchanges the key again at
+  its next try in the same launch. A `429` keeps the fan and their activities too, and the SDK does
+  not retry it on its own before the next launch. A key the server refuses still signs the fan out.
+- **A `hostToken` fan is no longer signed out offline because the provider cannot reach your
+  backend.** When the SDK asked your provider for a fresh token while the device was offline, a
+  provider that could not mint one could only return `null` or, on Flutter, throw or answer too
+  late, and each signed the fan out and erased the activities they had declared offline. Answer `unavailable` from
+  `setHostTokenResultProvider`, or, on Android and Flutter, let the provider throw, and the fan stays
+  signed in until the network is back.
+- **On iOS, the same fan identified again while the SDK revokes them is announced.** When the SDK
+  revoked a fan's session and your app identified the same fan again before the SDK had finished
+  erasing that fan's web data, neither `identityRevoked` nor `identityResolved` arrived. You now get
+  `identityRevoked`, then `identityResolved` for the fan identified again, in that order, as on
+  Android.
+- **On iOS, a session renewed while `logout()` erases no longer outlives the signed-out fan.** It
+  stayed behind, ready to be served to a game or restored at the next launch.
+- **The integration guide now names both ways the Flutter plugin's iOS side takes AppAuth.** Each
+  comes with its own version constraint: `AppAuth-iOS` up to the next minor from 1.7.5 through Swift
+  Package Manager, and the `AppAuth` pod `~> 1.7` through CocoaPods. It used to name the pod only.
+- **A hub or a panel on screen reloads when the same fan signs in another way.** When a fan you
+  identified with a host token signed in with `fanId`, or the reverse, the SDK cleared the page's
+  cookies but did not reload it, so the page stayed on screen without the fan's session. It now
+  reloads once, signed in as that fan, as it does for a change of fan. On iOS, the same fan
+  identified again while a lapsed session was being cleared now reloads the page once too, as on
+  Android.
+- **A `hostToken` fan is no longer signed out when the refresh of their session meets a busy server
+  and your app registered no provider.** Shortly before a fan's session expires, the SDK refreshes
+  it. When that refresh got no answer, a `429` or a `5xx`, and your app had registered no host token
+  provider, the fan was signed out at once, with an `identityRevoked` event whose reason was
+  `expired`, and the activities they had declared were erased, although their session was still
+  valid. The SDK now keeps the fan identified with their activities queued, emits nothing, and
+  refreshes again after 30 seconds, then on the same growing delay as its other renewals, and not
+  before a `Retry-After` of up to an hour the server sent. With a provider registered, or for a fan
+  signed in with `fanId`, nothing changes: the SDK goes on to your provider, or to the fan's refresh
+  token, at once. A session that does expire with no provider still ends with `expired`, when the
+  server refuses its refresh: until the server refuses it, the fan stays identified.
+
 ## 0.6.0
 
 Your app can now declare its fan's activities on all three channels, for Fastory to credit even

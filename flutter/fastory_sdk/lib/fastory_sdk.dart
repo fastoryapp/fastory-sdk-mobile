@@ -464,7 +464,10 @@ class FastoryAnonymous extends FastoryIdentity {
 
 /// Fastory login through the system browser, since 0.5.0. Needs a configuration by
 /// publishable key: configured by fanzone slug, it fails with
-/// `identify_mode_unavailable`.
+/// `identify_mode_unavailable`. On Android it fails with `invalid_application_id` when
+/// the login cannot return to the app: an application id holding an underscore, or an
+/// `appAuthRedirectScheme` placeholder that does not declare the lowercased id the build
+/// runs under, suffix included.
 class FastoryFanId extends FastoryIdentity {
   const FastoryFanId();
 
@@ -489,9 +492,82 @@ enum FastoryIdentityMode { anonymous, fanId, hostToken }
 
 /// Hands the SDK a fresh host assertion when it needs to renew a delegated session
 /// (`SPEC.md` § 2.6.3). Registered with [Fastory.setHostTokenProvider] and awaited when
-/// the SDK needs a token; returns a fresh JWT, or `null` when the host cannot supply
-/// one — in which case the session lapses and the fan becomes anonymous.
+/// the SDK needs a token; returns a fresh JWT, or `null` when the host no longer signs
+/// the fan in — in which case the session lapses and the fan becomes anonymous. A
+/// provider that throws could not answer: the fan stays identified and the SDK asks
+/// again later. To say so without throwing, register a [FastoryHostTokenResultProvider].
 typedef FastoryHostTokenProvider = Future<String?> Function();
+
+/// What the host's provider answers when the SDK asks it for a fresh assertion
+/// (`SPEC.md` § 2.6.3): [FastoryHostTokenResult.token], [FastoryHostTokenResult.unavailable]
+/// or [FastoryHostTokenResult.refused].
+sealed class FastoryHostTokenResult {
+  const FastoryHostTokenResult();
+
+  /// A fresh host JWT, which the SDK exchanges for a new session. A blank one reads as
+  /// [FastoryHostTokenResult.refused].
+  const factory FastoryHostTokenResult.token(String jwt) = FastoryHostTokenResultToken;
+
+  /// The host cannot mint an assertion right now — no network, its backend out of reach.
+  /// The fan stays identified, their activities stay queued, nothing is emitted, and the
+  /// SDK asks again later.
+  const factory FastoryHostTokenResult.unavailable() = FastoryHostTokenResultUnavailable;
+
+  /// The host no longer signs this fan in. The SDK signs the fan out with
+  /// [FastoryIdentityRevoked] (`reason: expired`) and erases their activities.
+  const factory FastoryHostTokenResult.refused() = FastoryHostTokenResultRefused;
+}
+
+/// [FastoryHostTokenResult.token]: a fresh host JWT.
+final class FastoryHostTokenResultToken extends FastoryHostTokenResult {
+  const FastoryHostTokenResultToken(this.jwt);
+
+  final String jwt;
+
+  @override
+  bool operator ==(Object other) =>
+      other is FastoryHostTokenResultToken && other.jwt == jwt;
+
+  @override
+  int get hashCode => jwt.hashCode;
+
+  @override
+  String toString() => 'FastoryHostTokenResult.token';
+}
+
+/// [FastoryHostTokenResult.unavailable]: no assertion right now, ask again later.
+final class FastoryHostTokenResultUnavailable extends FastoryHostTokenResult {
+  const FastoryHostTokenResultUnavailable();
+
+  @override
+  bool operator ==(Object other) => other is FastoryHostTokenResultUnavailable;
+
+  @override
+  int get hashCode => (FastoryHostTokenResultUnavailable).hashCode;
+
+  @override
+  String toString() => 'FastoryHostTokenResult.unavailable';
+}
+
+/// [FastoryHostTokenResult.refused]: the host no longer signs this fan in.
+final class FastoryHostTokenResultRefused extends FastoryHostTokenResult {
+  const FastoryHostTokenResultRefused();
+
+  @override
+  bool operator ==(Object other) => other is FastoryHostTokenResultRefused;
+
+  @override
+  int get hashCode => (FastoryHostTokenResultRefused).hashCode;
+
+  @override
+  String toString() => 'FastoryHostTokenResult.refused';
+}
+
+/// Hands the SDK a fresh host assertion, or says why it cannot, when the SDK needs to
+/// renew a delegated session (`SPEC.md` § 2.6.3). Registered with
+/// [Fastory.setHostTokenResultProvider]. A provider that throws reads as
+/// [FastoryHostTokenResult.unavailable].
+typedef FastoryHostTokenResultProvider = Future<FastoryHostTokenResult> Function();
 
 class FastoryResolvedIdentity {
   const FastoryResolvedIdentity(this.mode, this.fanId);
@@ -703,20 +779,43 @@ abstract final class Fastory {
     return false;
   }
 
-  static FastoryHostTokenProvider? _hostTokenProvider;
+  static FastoryHostTokenResultProvider? _hostTokenProvider;
   static bool _requestHandlerInstalled = false;
 
   /// Registers the closure the SDK calls to obtain a fresh host assertion when a
   /// delegated session must be renewed (`SPEC.md` § 2.6.3). Pass `null` to clear it.
   ///
   /// The SDK calls back into Dart (`requestHostToken`) only when it needs a token;
-  /// the provider returns a fresh JWT, or `null` when the host cannot supply one — in
-  /// which case the session lapses and the fan becomes anonymous. Setting the provider
-  /// renews nothing for a fan who has a session, but a [FastoryHostToken] fan restored
-  /// without one is re-exchanged through it right after, on the next turn of the main
-  /// thread — register it before `configure` so that happens at launch.
+  /// the provider returns a fresh JWT, or `null` when the host no longer signs the fan
+  /// in — in which case the session lapses and the fan becomes anonymous. A provider
+  /// that throws could not answer: the fan stays identified and the SDK asks again
+  /// later. Setting the provider renews nothing for a fan who has a session, but a
+  /// [FastoryHostToken] fan restored without one is re-exchanged through it right after,
+  /// on the next turn of the main thread — register it before `configure` so that
+  /// happens at launch. It replaces any provider registered with
+  /// [setHostTokenResultProvider].
   static Future<void> setHostTokenProvider(
     FastoryHostTokenProvider? provider,
+  ) {
+    return setHostTokenResultProvider(
+      provider == null
+          ? null
+          : () async {
+              final String? token = await provider();
+              return token == null
+                  ? const FastoryHostTokenResult.refused()
+                  : FastoryHostTokenResult.token(token);
+            },
+    );
+  }
+
+  /// Registers the closure the SDK calls to obtain a fresh host assertion when a
+  /// delegated session must be renewed (`SPEC.md` § 2.6.3), answering
+  /// [FastoryHostTokenResult.token], [FastoryHostTokenResult.unavailable] or
+  /// [FastoryHostTokenResult.refused]. Pass `null` to clear it. It replaces any provider
+  /// registered with [setHostTokenProvider], and is consulted at the same moments.
+  static Future<void> setHostTokenResultProvider(
+    FastoryHostTokenResultProvider? provider,
   ) {
     _hostTokenProvider = provider;
     if (!_requestHandlerInstalled) {
@@ -732,13 +831,24 @@ abstract final class Fastory {
   }
 
   /// Native → Dart calls land here. Only `requestHostToken` is expected: the native side needs a
-  /// fresh assertion and the registered provider answers it, or answers `null` when it has none.
+  /// fresh assertion, and the registered provider's answer travels as the token, as `null` for a
+  /// refusal, or as `{'unavailable': true}` when it could not answer.
   static Future<Object?> _handleMethodCall(MethodCall call) async {
-    if (call.method == 'requestHostToken') {
-      return _hostTokenProvider == null ? null : await _hostTokenProvider!.call();
+    if (call.method != 'requestHostToken') return null;
+    final FastoryHostTokenResultProvider? provider = _hostTokenProvider;
+    if (provider == null) return null;
+    try {
+      return switch (await provider()) {
+        FastoryHostTokenResultToken(:final String jwt) => jwt,
+        FastoryHostTokenResultUnavailable() => _hostTokenUnavailable,
+        FastoryHostTokenResultRefused() => null,
+      };
+    } catch (_) {
+      return _hostTokenUnavailable;
     }
-    return null;
   }
+
+  static const Map<String, Object?> _hostTokenUnavailable = <String, Object?>{'unavailable': true};
 
   /// What the SDK answers the next time a web surface asks for [type] over the bridge
   /// (`SPEC.md` § 13.8) — the fan token a game requests from its host page, in the place

@@ -44,7 +44,7 @@ Two of those three restrictions are permanent and normative, not historical: the
 
 ## 2. Public API Surface
 
-The SDK exposes **nine operations** — `configure`, `openGames`, `close` (since 0.1), `identify`, `logout` and `setBridgeReply` (since 0.4.0), `openMembership` (since 0.5.0), `setHostTokenProvider` (since 0.5.0), and `trackActivity` (since 0.6.0, § 14) — and **one event stream** carrying the twelve events of § 5.3. Signatures below are normative; implementations MUST match them exactly. **The blocks below are the whole public surface, in both directions** (since 0.5.1): every name they declare MUST be public, and a native core MUST NOT make public, to Swift or Kotlin callers, a name they do not declare — a Kotlin class kept `internal` still reads as public in bytecode to a Java caller, and is no more API for it. A public name nobody declared is one an integrator can build against while nobody decided to publish it: § 10 does not lock it, yet withdrawing it still breaks that integrator's build. Each change is checked against these blocks.
+The SDK exposes **ten operations** — `configure`, `openGames`, `close` (since 0.1), `identify`, `logout` and `setBridgeReply` (since 0.4.0), `openMembership` (since 0.5.0), `setHostTokenProvider` (since 0.5.0), `trackActivity` (since 0.6.0, § 14), and `setHostTokenResultProvider` (since 0.6.1) — and **one event stream** carrying the twelve events of § 5.3. Signatures below are normative; implementations MUST match them exactly. **The blocks below are the whole public surface, in both directions** (since 0.5.1): every name they declare MUST be public, and a native core MUST NOT make public, to Swift or Kotlin callers, a name they do not declare — a Kotlin class kept `internal` still reads as public in bytecode to a Java caller, and is no more API for it. A public name nobody declared is one an integrator can build against while nobody decided to publish it: § 10 does not lock it, yet withdrawing it still breaks that integrator's build. Each change is checked against these blocks.
 
 **Two of the senses the word *surface* carries here can be read for one another, so this is which is which.** One is a web view the SDK presents — the hub, or a game: that is `FastorySurface` in the API (§ 2.2–2.4, § 5.3) and *web surface* in § 13. The other is a set of exported names — *the public surface* of this section, *the two native API surfaces*, *the Dart surface*. Which one a sentence means follows from what it is about: a surface that loads, fails or is presented is the first; a surface a host compiles against is the second. Where it means an area of exposure instead — *a leak surface*, *an assertion surface* — it is neither of the two; that is the ordinary English word.
 
@@ -255,8 +255,21 @@ public struct FastoryIdentityRevocation: Equatable {
 }
 
 // since 0.5.0 — asked for a fresh host JWT when a delegated session must be renewed (§ 2.6.3). Call
-// the completion with the new JWT, or with `nil` when the host cannot supply one.
+// the completion with the new JWT, or with `nil` when the fan is no longer signed in to the host.
 public typealias FastoryHostTokenProvider = (@escaping (String?) -> Void) -> Void
+
+// since 0.6.1 — what a host token provider answers (§ 2.6.3): a fresh JWT, an answer it cannot give
+// right now, or the fan no longer signed in to the host. A blank token reads as `.refused`.
+// `description` is the case's name only, so a logged answer never carries the JWT.
+public enum FastoryHostTokenResult: Equatable, Sendable, CustomStringConvertible {
+    case token(String)
+    case unavailable
+    case refused
+    public var description: String
+}
+
+// since 0.6.1 — the provider of `setHostTokenResultProvider`; call the completion once.
+public typealias FastoryHostTokenResultProvider = (@escaping (FastoryHostTokenResult) -> Void) -> Void
 
 // since 0.6.0 — why `trackActivity` refused a call (§ 14.1); nothing entered the queue
 public enum FastoryActivityError: Error, Equatable {
@@ -321,6 +334,10 @@ public enum Fastory {
     // since 0.5.0 (§ 2.6.3). The provider the SDK asks when a delegated session must be renewed,
     // and at its registration for a `hostToken` fan restored without a session; `nil` unregisters it.
     public static func setHostTokenProvider(_ provider: FastoryHostTokenProvider?)
+
+    // since 0.6.1 (§ 2.6.3). The same provider slot, answered with a `FastoryHostTokenResult`;
+    // registering either kind replaces the other, and `nil` unregisters it.
+    public static func setHostTokenResultProvider(_ provider: FastoryHostTokenResultProvider?)
 
     // since 0.6.0 (§ 14.1). Returns at once; a refusal throws `FastoryActivityError`.
     public static func trackActivity(_ type: String, metadata: [String: Any] = [:]) throws
@@ -424,9 +441,23 @@ enum class FastoryRevocationReason { REJECTED, EXPIRED }
 data class FastoryIdentityRevocation(val reason: FastoryRevocationReason, val code: String? = null)
 
 // since 0.5.0 — asked for a fresh host JWT when a delegated session must be renewed (§ 2.6.3). Call
-// the completion with the new JWT, or with null when the host cannot supply one.
+// the completion with the new JWT, or with null when the fan is no longer signed in to the host.
 fun interface FastoryHostTokenProvider {
     fun provideHostToken(completion: (String?) -> Unit)
+}
+
+// since 0.6.1 — what a host token provider answers (§ 2.6.3): a fresh JWT, an answer it cannot give
+// right now, or the fan no longer signed in to the host. A blank token reads as Refused.
+sealed interface FastoryHostTokenResult {
+    class Token(val jwt: String) : FastoryHostTokenResult
+    object Unavailable : FastoryHostTokenResult
+    object Refused : FastoryHostTokenResult
+}
+
+// since 0.6.1 — the provider of setHostTokenResultProvider; call the completion once. An exception
+// either provider kind throws synchronously, before answering, reads as Unavailable.
+fun interface FastoryHostTokenResultProvider {
+    fun provideHostTokenResult(completion: (FastoryHostTokenResult) -> Unit)
 }
 
 // since 0.6.0 — a refused trackActivity call (§ 14.1): `fan_not_identified`,
@@ -479,6 +510,10 @@ object Fastory {
     // since 0.5.0 (§ 2.6.3). The provider the SDK asks when a delegated session must be renewed,
     // and at its registration for a `hostToken` fan restored without a session; null unregisters it.
     fun setHostTokenProvider(provider: FastoryHostTokenProvider?)
+
+    // since 0.6.1 (§ 2.6.3). The same provider slot, answered with a FastoryHostTokenResult;
+    // registering either kind replaces the other, and null unregisters it.
+    fun setHostTokenResultProvider(provider: FastoryHostTokenResultProvider?)
 
     // since 0.6.0 (§ 14.1). Returns at once, from any thread.
     @Throws(FastoryActivityException::class)
@@ -658,8 +693,31 @@ enum FastoryBridgeRequestType {
 }
 
 // since 0.5.0 — asked for a fresh host JWT when a delegated session must be renewed (§ 2.6.3);
-// completes with the new JWT, or with null when the host cannot supply one.
+// completes with the new JWT, or with null when the fan is no longer signed in to the host. A throw
+// reads as an answer it cannot give right now (since 0.6.1).
 typedef FastoryHostTokenProvider = Future<String?> Function();
+
+// since 0.6.1 — what a host token provider answers (§ 2.6.3): a fresh JWT, an answer it cannot give
+// right now, or the fan no longer signed in to the host. A blank token reads as refused.
+sealed class FastoryHostTokenResult {
+  const FastoryHostTokenResult();
+  const factory FastoryHostTokenResult.token(String jwt) = FastoryHostTokenResultToken;
+  const factory FastoryHostTokenResult.unavailable() = FastoryHostTokenResultUnavailable;
+  const factory FastoryHostTokenResult.refused() = FastoryHostTokenResultRefused;
+}
+final class FastoryHostTokenResultToken extends FastoryHostTokenResult {
+  const FastoryHostTokenResultToken(this.jwt);
+  final String jwt;
+}
+final class FastoryHostTokenResultUnavailable extends FastoryHostTokenResult {
+  const FastoryHostTokenResultUnavailable();
+}
+final class FastoryHostTokenResultRefused extends FastoryHostTokenResult {
+  const FastoryHostTokenResultRefused();
+}
+
+// since 0.6.1 — the provider of setHostTokenResultProvider; a throw reads as unavailable.
+typedef FastoryHostTokenResultProvider = Future<FastoryHostTokenResult> Function();
 
 class Fastory {
   static Future<void> configure(FastoryConfig config);
@@ -682,6 +740,10 @@ class Fastory {
   // since 0.5.0 (§ 2.6.3). The provider the SDK asks when a delegated session must be renewed,
   // and at its registration for a `hostToken` fan restored without a session; null unregisters it.
   static Future<void> setHostTokenProvider(FastoryHostTokenProvider? provider);
+
+  // since 0.6.1 (§ 2.6.3). The same provider slot, answered with a FastoryHostTokenResult;
+  // registering either kind replaces the other, and null unregisters it.
+  static Future<void> setHostTokenResultProvider(FastoryHostTokenResultProvider? provider);
 
   // since 0.6.0 (§ 14). Declares one activity of the identified fan; completes at once.
   static Future<void> trackActivity(
@@ -751,8 +813,8 @@ signed-in fan, sign-out entries — a *Log out* button, a sign-out link in a mes
 WebView none of the sign-in entries may open a login form, a drawer, a popup or any other window, and
 none of the sign-out entries may end the fan's session in the page: the fan's session belongs to the
 host, through `identify` and `logout`. A page that ended it on its own would show no fan while the
-SDK still holds one, and since the presented hub or panel reloads only when the identified fan
-changes (§ 2.6.1), the same fan signed in again would find it still signed out. What a page does instead
+SDK still holds one, and since the presented hub or panel does not reload when the same fan is
+identified again in the same mode (§ 2.6.1), that fan signed in again would find it still signed out. What a page does instead
 follows from `handlesLoginRequests` (§ 2.1), which it reads from the `hostLogin` parameter of the
 address it was loaded with (§ 3.2, § 3.3, § 3.5):
 
@@ -802,7 +864,21 @@ Three properties of the `fanId` login, all normative:
   identifier (iOS) / package name (Android) already bound to the publishable key. The server refuses
   a code minted for any other pair, and the PKCE verifier — generated and held by the OpenID library —
   ties the exchange to the app that opened the login. A host never chooses, passes or configures the
-  redirect.
+  redirect. **On Android, the scheme the browser comes back on must be one the app declares**
+  (since 0.6.1). The login page rebuilds the redirect as a URL, which refuses `_` in a scheme and
+  lowercases one, while Android matches an intent's scheme case-sensitively. So an application
+  identifier holding `_` can never bring the fan back, and any other brings them back on its
+  lowercased form, which only an app declaring that form receives. The identifier is the one the
+  app runs under, a build variant's `applicationIdSuffix` included. `identify(fanId)` decides this
+  at its pre-flight, on the package name when no identifier is recorded yet: an identifier holding
+  `_`, or one for which no exported activity of the app's own package handles
+  `<lowercased identifier>://fastory/callback` as a browser starts it (view action, default and
+  browsable categories), is refused with `invalid_application_id` before any browser opens, and the
+  error message names which case applies — an underscore, an uppercase letter, or an undeclared
+  scheme. When the SDK holds no application context to ask, only an identifier holding `_` or an
+  uppercase letter is refused. Every other identifier proceeds, its redirect keeping the
+  identifier's exact case, which is what the server compares against. iOS bundle identifiers are
+  not concerned and are never refused.
 - **A dismissed login is a resolution failure, not a pre-flight.** The fan walked away from a login
   the SDK had already committed to: the call fails with `login_cancelled` and the SDK lands on
   anonymous (§ 2.6.1), never on the previously resolved fan. An already signed-in fan in the system
@@ -827,12 +903,13 @@ The whole of `identify` follows from one rule:
 - **Resolving a different identity replaces the session.** Erase first (§ 7.4), then resolve. Nothing
   of the previous fan survives — including the warm hub and the preloaded games.
 - **A pre-flight refusal leaves the current identity untouched.** A call refused before anything is
-  attempted fails with one of exactly four codes (§ 5.4): `not_configured`, `invalid_identity_mode`
-  (a `mode` argument the channel does not know, § 5.2), `invalid_host_token` and
-  `identify_mode_unavailable`. It erases nothing, starts no exchange and no login, emits no event,
+  attempted fails with one of exactly five codes (§ 5.4): `not_configured`, `invalid_identity_mode`
+  (a `mode` argument the channel does not know, § 5.2), `invalid_host_token`,
+  `identify_mode_unavailable` and, on Android since 0.6.1, `invalid_application_id` (§ 2.6). It
+  erases nothing, starts no exchange and no login, emits no event,
   and leaves the standing bridge answer as it was (§ 13.8.6): the identity in force before the call,
   a signed-in fan or an anonymous visitor, is still in force after it. Implementations MUST decide
-  these four before touching any state, so that asking for a mode the configuration cannot serve
+  these five before touching any state, so that asking for a mode the configuration cannot serve
   never signs a fan out. The Dart side also raises `invalid_identity_mode` when the native side
   *answers* with a mode it does not know. That raise is not a refusal: it comes after the call
   resolved, so the identity is whatever the native side resolved, and it reports a defect in the
@@ -857,7 +934,9 @@ The whole of `identify` follows from one rule:
   `identify` called after `logout()` decides the identity the SDK lands on, even when it resolves
   before the sign-out has finished erasing: its fan stays identified, and, coming after a sign-out,
   that `identify` emits `identityResolved`, for the fan or the anonymous visitor `logout()` signed
-  out as for any other.
+  out as for any other. A fan the sign-out drops leaves no session behind, not even one a renewal set
+  up again while the sign-out was erasing: no session, no standing bridge answer (§ 13.8.6) and no
+  identity kept across launches outlives the fan.
 - **The last call decides.** The answer of an `identify` that a later `identify`, `logout()` or
   replacing `configure` superseded changes nothing, whenever it arrives: no identity, no session, no
   event. An `identify` refused at its pre-flight supersedes nothing, an earlier call still waiting
@@ -879,9 +958,10 @@ The whole of `identify` follows from one rule:
   hub or membership panel, so the page shows the fan the SDK now holds, or no fan: the hub through the
   session handoff, the panel on the address it was opened at, whose page asks for the session again
   (§ 3.5). A transition that leaves the identified fan as it was MUST NOT reload either: the same fan
-  identified again, the § 2.6.3 renewal, and a move between not identified and anonymous, neither of
-  which identifies anyone. § 7 holds the rule in full, with the reload a superseded call's erasure
-  still owes the page it ran under.
+  identified again in the same mode, the § 2.6.3 renewal, and a move between not identified and
+  anonymous, neither of which identifies anyone. The same fan reached in another mode is the
+  exception: that transition erases (§ 7.4), so the page MUST reload, as that fan. § 7 holds the rule
+  in full, with the reload an erasure still owes the page it ran under when the fan stays.
 - `identify` MUST NOT block the caller, and MUST NOT throw across the bridge (§ 5.4). It MAY be called
   before or after `openGames()`. Calling it before `configure()` fails with `not_configured` — the same
   code `openGames()` already uses, not a new one.
@@ -941,8 +1021,25 @@ ignored one is in flight waits for it, as any renewal does, and MUST then run fo
 than end with the answer it waited for.
 
 **The provider.** `setHostTokenProvider` registers the closure the SDK calls back — `requestHostToken`
-(§ 5.2) — when it needs a fresh assertion for a `hostToken` fan. A provider that returns `null` means
-the session lapses, and so does a session that expires with none registered (*Revocation* below).
+(§ 5.2) — when it needs a fresh assertion for a `hostToken` fan. Since 0.6.1,
+`setHostTokenResultProvider` registers one that answers with a `FastoryHostTokenResult`; there is one
+provider slot, so registering either kind replaces the other, and clearing either clears it. A
+provider has three answers:
+
+- **a token** — the SDK re-exchanges it, as *Renewal* above describes. A blank token is a refusal.
+- **unavailable** — the provider cannot answer right now, typically because the host has no network to
+  mint its assertion. The SDK MUST keep the fan as it keeps them when a re-exchange reaches no verdict:
+  identified, their stored identity and their activities kept, nothing emitted, and the provider asked
+  again at the next renewal attempt. A provider that throws before answering (on Android and in
+  Flutter), or a Flutter provider whose answer comes back as a channel error or does not arrive in
+  time (§ 5.2), answers unavailable. A Flutter plugin no longer attached to its engine has no provider
+  to ask, and answers refused.
+- **refused** — the fan is no longer signed in to the host. The session lapses (*Revocation* below).
+  `setHostTokenProvider`'s `null` is a refusal.
+
+The SDK MUST act on a provider's first answer to a request only: a later answer to the same request,
+or a throw after the provider has answered, changes nothing. A session that expires with no provider
+registered lapses too.
 **The SDK MUST NOT call it for a `fanId` fan**, nor re-exchange a host assertion on that fan's behalf:
 the host did not sign that fan in, so an assertion it returned would name the host's own user, not the
 fan who signed in to Fastory.
@@ -1011,26 +1108,78 @@ normative:
   token is its rotation: a token used by two holders is used twice, and the second use ends the chain
   for both.
 
+**The re-exchange (`hostToken`) reads its answer by the same rule.** A re-exchange of
+the provider's assertion that gets no answer — offline, timed out — a `429` or any `5xx` reached no
+verdict: it is **transient**, as for the refresh token above. The fan stays identified, the identity
+kept for the next launch stays, the fan's activities stay in the queue (§ 14.2), no event is emitted,
+and the SDK tries again later. Any other `4xx`, with or without a body, is a refusal, as `rejected`,
+carrying the API's `code` when the answer named one, and ends the session as *Revocation* below
+describes. This rule reads the answer of the re-exchange itself.
+
+**The exchange of the key that a re-exchange waits for (since 0.6.1).** A re-exchange first needs the
+workspace the publishable key resolves to (§ 2.5), as for a fan restored at launch. When that
+exchange of the key gets no answer, or any `5xx` whatever its body names, it reached no verdict: the
+fan is kept as above, and the SDK MUST send a new exchange of the key at the next attempt of the same
+launch rather than reuse that failure. A `429`, whatever its body names (`sdk_rate_limited`, or
+nothing), refuses neither the key nor the fan: the fan is kept with their queue and no event is
+emitted, but it is not transient either (§ 2.5). The renewal arms no retry for it, and a later
+renewal of that launch MUST NOT exchange the key again; the next launch tries again. Any other answer
+refuses the key: the session ends as *Revocation* below describes, as `rejected`, carrying the
+endpoint's `code` when it named one.
+
+**The refresh of the session, when it reaches no verdict (since 0.6.1).** The server-side refresh
+that *Renewal* above tries first is read by the same rule: no answer — offline, timed out — a `429`
+or any `5xx` reached no verdict and refused nothing, and any other `4xx` refuses the refresh. A
+refused refresh goes on to the mode's own credential, as *Renewal* describes. A refresh that reached
+no verdict goes on to it too, at once, when the fan's mode has a credential to present — the stored
+refresh token of a `fanId` fan, a registered provider for a `hostToken` fan — and that credential's
+answer is then read as above. A `hostToken` fan with no provider registered has none, and their
+session may still be valid: the renewal ends there with no verdict. The SDK MUST NOT revoke that fan
+for it: the fan stays identified, with the session they hold, the identity kept for the next launch
+and their activities in the queue (§ 14.2), no event is emitted, and the SDK refreshes the session
+again on the retry below. Only a refusal ends that session: once it has expired, the server refuses
+the refresh a retry sends, and the session lapses then (*Revocation* below). A retry that again
+reaches no verdict keeps the fan again, past the session's expiry included.
+
+**When a renewal that reached no verdict tries again (since 0.6.1).** A renewal that reached no
+verdict — a refresh grant or a re-exchange answered as transient above, an exchange of the key that
+reached no verdict, a refresh of the session that ended the renewal with no verdict, a provider that
+answered unavailable, a stored refresh token that could not be
+read yet — keeps the fan and MUST arm one retry, on a delay that backs off: 30 seconds after the
+first such renewal, doubled after each one that follows up to 5 minutes, each delay drawn up to a
+fifth shorter so that devices behind one address, such as a stadium's, do not come back at the same
+second. When the answer carried a `Retry-After` in seconds, the delay is at least that, read up to
+one hour and drawn up to a fifth longer for the same reason, so it may pass 5 minutes; a
+`Retry-After` given as a date is not read. The moments
+that ask the provider below still ask while the retry is pending, and an attempt to send activities
+is paced as § 14.3 describes; a renewal they start that reaches no verdict too is the next failure,
+and re-arms the one retry on the next delay. A renewal that succeeds, a new session, an `identify`,
+a `logout()` or a new configuration starts the delays over at 30 seconds.
+
 **Revocation.** When a session expires with no way to renew it, or a background renewal is refused —
 a re-exchange of a host assertion, or a `fanId` fan's refresh token — the SDK MUST drop the identity
 to anonymous — erasing per § 7.4, the stored refresh token included, and revoking the standing bridge
 answer (§ 13.8.6) — and emit `identityRevoked` (§ 5.3) carrying a `reason` the host can act on:
 `expired` when nothing could renew it — no provider for a session that expired, a provider that
-returned nothing, or a refresh token past its lifetime — and `rejected` (with the API's `code` when it
+refused, or a refresh token past its lifetime — and `rejected` (with the API's `code` when it
 named one) when a renewal was refused. A `fanId` fan's revocation carries one of the same two reasons;
 there is no other. For a `fanId` fan it often arrives shortly after launch, since the launch renewal is
 where the SDK learns that the token aged out, that its key was revoked or that a reuse ended its chain.
 A refused session MUST NOT leave a blank panel: the host is told, and may re-`identify` or let the fan
 continue anonymously. The live game pages are told the same way as for a renewal (§ 13.9): the signal
 fires, the page re-asks, and `unavailable` (§ 13.8.2) is the answer that tells it the fan is gone.
+A revocation stands when a later `identify`, `logout()` or replacing `configure()` begins while it is
+erasing: `identityRevoked` is still emitted, once, and before any `identityResolved` that later call
+emits; for that call the revoked fan is already gone, so the same fan identified again is announced
+with `identityResolved`, as after a sign-out (§ 2.6.1).
 
 **No provider yet is not a revocation.** A `hostToken` fan restored without a session while no
 provider is registered has no session to expire and no answer to refuse: a provider may still be
 registered. Until one is, that fan MUST stay identified without a session — the identity kept, for
 this launch and the next — with the standing bridge answer unset, so the surfaces show the fan
 anonymous, and the SDK MUST NOT emit `identityRevoked` for it. Once a provider is registered, the
-rules above apply: the SDK asks it (*When the provider is asked* above), and a provider that returns
-nothing revokes the fan with `expired`.
+rules above apply: the SDK asks it (*When the provider is asked* above), and a provider that refuses
+revokes the fan with `expired`.
 
 **Persistence.** The verified identity — its `mode` and `fanId` — MUST survive between launches,
 scoped to the workspace and environment it was resolved under. Beside it, the SDK stores **a refresh
@@ -1224,7 +1373,7 @@ The page renders the workspace's bot alone, filling its frame, with no close con
 
 The SDK composes this URL itself. The host names one part of it at the call, the sequence, and one through its configuration, `hostLogin`; the rest is the SDK's: `workspaceId` is the one the publishable-key exchange resolved, `consent` is always `0` — the banner is suppressed without asserting analytics consent, as on the hub and game URLs — `locale` is forwarded only when the configuration carries one, and `hostLogin` only when it declares `handlesLoginRequests`. `theme` is **not** forwarded: the page does not read it.
 
-**The panel of an identified fan is signed in as that fan.** The URL carries no session, and the SDK adds none to it: the page asks for the fan's session over the reply channel (§ 13.8), as a game does, and exchanges the answer for a session on its own origin when it loads. A panel opened while a fan is identified therefore shows that fan signed in; with nobody identified the request is answered `unavailable` (§ 13.8.2) and the panel is anonymous. A panel already on screen when the identified fan changes is reloaded on the address it was opened at, its sequence included, and its page asks again — the same rule as the hub's (§ 2.6.1, § 7). **A prepared page is reusable only for the session it read** (§ 11). The page asks once, when it loads, so what it read is decided when it starts loading: the session in force then — or, for a page loaded while the fan's token is deferred for a `fanId` fan's launch renewal (§ 13.8.2), the answer that deferral ends with. That stays with the page wherever it goes — into the warm slot by `prewarm`, or back into it from a closing presentation — and a panel page that read no session, or another fan's, MUST NOT be presented once a session stands for the current fan; the opening loads instead. It is never decided when the page is put in the slot: a panel on screen while the session of a fan restored at launch lands is not reloaded, since the fan did not change, so its page is still the one that read none. A first `identify`, and a session that lands for a fan restored at launch after the page read none, both make that difference; a session renewed for the same fan does not, nor does a deferral that ends signed in, and the prepared page stays.
+**The panel of an identified fan is signed in as that fan.** The URL carries no session, and the SDK adds none to it: the page asks for the fan's session over the reply channel (§ 13.8), as a game does, and exchanges the answer for a session on its own origin when it loads. A panel opened while a fan is identified therefore shows that fan signed in; with nobody identified the request is answered `unavailable` (§ 13.8.2) and the panel is anonymous. A panel already on screen when the identified fan changes, or when an erasure removed its web data while the same fan stays (§ 7), is reloaded on the address it was opened at, its sequence included, and its page asks again — the same rule as the hub's (§ 2.6.1, § 7). **A prepared page is reusable only for the session it read** (§ 11). The page asks once, when it loads, so what it read is decided when it starts loading: the session in force then — or, for a page loaded while the fan's token is deferred for a `fanId` fan's launch renewal (§ 13.8.2), the answer that deferral ends with. That stays with the page wherever it goes — into the warm slot by `prewarm`, or back into it from a closing presentation — and a panel page that read no session, or another fan's, MUST NOT be presented once a session stands for the current fan; the opening loads instead. It is never decided when the page is put in the slot: a panel on screen while the session of a fan restored at launch lands is not reloaded, since the fan did not change, so its page is still the one that read none. A first `identify`, and a session that lands for a fan restored at launch after the page read none, both make that difference; a session renewed for the same fan does not, nor does a deferral that ends signed in, and the prepared page stays.
 
 **The parameter is `sequence` and the argument is `sequenceId`** (§ 2.2–2.4, § 5.2). The two names are deliberate — the wire carries the page's vocabulary, the API reads as what a host holds, a string identifying a sequence — and this is the one place that says so. Three rules bind every implementation:
 
@@ -1410,7 +1559,8 @@ Argument: a `Map<String, Object?>` naming a request type and the answer it stand
 
 Registers — or clears — the closure the SDK calls to obtain a fresh host assertion when a `hostToken`
 fan's session needs renewing (§ 2.6.3). It is never called for a `fanId` fan, whose session renews
-with its refresh token.
+with its refresh token. Dart's `setHostTokenProvider` and `setHostTokenResultProvider` both send this
+call: the provider stays on the Dart side, and only its answer crosses the channel.
 
 ```json
 { "hasProvider": true }
@@ -1430,10 +1580,14 @@ The one call that travels **native → Dart**. When the SDK needs a fresh assert
 registered, the native side invokes `requestHostToken` (no arguments) over the same method channel;
 the Dart side calls the registered provider and returns its result.
 
-- The response MUST be the fresh JWT as a string, or `null` when the host cannot supply one. A `null`,
-  an error, or no handler MUST all read as "no token" — the SDK then revokes with `reason: expired`.
+- The response MUST be the fresh JWT as a string for a token, `null` for a refusal — the SDK then
+  revokes with `reason: expired` — or, since 0.6.1, `{"unavailable": true}` when the provider cannot
+  answer right now, which the Dart side also returns when the provider throws. A Flutter error or no
+  handler MUST read as unavailable too; a plugin no longer attached to its engine answers refused, as
+  it always did.
 - The call is asynchronous and non-blocking: the native side MUST NOT stall the SDK waiting for it, and
-  a host that never answers is treated as `null`.
+  a host that does not answer within 15 seconds is treated as unavailable (since 0.6.1; before, as
+  `null`).
 
 #### `trackActivity` (since 0.6.0)
 
@@ -1529,6 +1683,7 @@ Ordering guarantees:
   re-exchange of a host assertion, or a `fanId` fan's refresh token, at launch as later. A
   host-driven drop MUST NOT emit it — `logout()` and a replacing `configure()` are actions the host
   already knows about, and an explicit `identify` that fails reports through its own return, not here.
+  A revocation that began before such a call is still the SDK's own, and is emitted once (§ 2.6.3).
   Nor is it emitted for a `fanId` identity found at launch without its refresh token, which nothing
   refused (§ 2.6.3).
 
@@ -1545,11 +1700,12 @@ never on the message:
 | `identify_mode_unavailable` | An identified mode — `fanId` or `hostToken` — asked of an SDK configured by fanzone slug rather than publishable key (§ 2.6): the slug path carries no key to prove the caller with and no workspace to exchange against |
 | `invalid_identity_mode` | The `mode` argument is not one of the three names. The Dart side also raises it when the native side answers with a mode it does not know; § 2.6.1 says what each case leaves |
 | `invalid_host_token` | The `hostToken` JWT is absent or blank. A malformed or expired one is not caught here — the SDK does not validate the token (§ 12); it comes back as `identify_rejected` with the API's code |
+| `invalid_application_id` | Android only, since 0.6.1: `fanId` asked of an app the login cannot return to — its application identifier holds `_`, or the app does not declare the identifier's lowercased form as a scheme, as when an uppercase letter is left as it is or a build variant's suffix is missing from the declaration (§ 2.6). Decided before any browser opens |
 | `login_cancelled` | The fan dismissed the system-browser login (`fanId`) |
 | `identify_rejected` | The API refused the identity. The `details` carry its machine-readable `code` when the refusal named one — e.g. a `hostToken` the API could not verify — and no `code` when it did not, as in § 2.5 |
 | `identify_network_error` | The identity could not be reached. Distinct from `identify_rejected`: nothing was refused |
 
-§ 2.6.1 sorts these codes into two families, and its lists are the normative ones. The four
+§ 2.6.1 sorts these codes into two families, and its lists are the normative ones. The five
 **pre-flight** codes are decided before anything is attempted and leave the **current** identity
 exactly as it was. The three **resolution failures** leave the SDK **anonymous** — a code returned
 there is never a code returned *instead of* cleaning up.
@@ -1664,16 +1820,18 @@ A hub or a panel already on screen when the identified fan changes would otherwi
 previous fan, or nobody, for as long as it stays open — over cookies § 7.4 may have erased under it,
 or with the session its page adopted when it loaded. Implementations MUST therefore reload the
 presented surface, hub or membership panel alike, when an identity transition changes the identified
-fan, and only then. The identified fan is the `fanId` of the identity in force — there is none when
-the SDK is not identified, and none when it is anonymous (§ 2.6.2) — compared before and after the
-transition:
+fan, or when the erasure it carries (§ 7.4) removed the web data of a fan still identified once it
+completes, whatever the mode that identifies them — and only then. The identified fan is the `fanId`
+of the identity in force — there is none when the SDK is not identified, and none when it is
+anonymous (§ 2.6.2) — compared before and after the transition:
 
 | Transition | Presented hub or panel |
 |---|---|
 | No fan → a fan: an `identify` resolving `hostToken` or `fanId` | MUST reload, signed in as that fan |
 | Fan A → fan B | MUST reload, signed in as B |
 | A fan → no fan: `logout()`, a § 2.6.3 revocation, an `identify(anonymous)`, or an `identify` that fails and lands anonymous (§ 2.6.1) | MUST reload, anonymous |
-| The same fan identified again (§ 2.6.1) | MUST NOT reload, unless a superseded call's erasure ran under the page (below) |
+| The same fan identified again in the same mode (§ 2.6.1), which erases nothing | MUST NOT reload, unless another call's erasure ran under the page (below) |
+| The same fan reached in another mode — a `hostToken` fan signing in with `fanId`, or the reverse — which erases (§ 7.4) | MUST reload, signed in as that fan |
 | The § 2.6.3 renewal — same fan, fresh session | MUST NOT reload |
 | Not identified ↔ anonymous | MUST NOT reload — nobody is identified on either side |
 
@@ -1682,11 +1840,13 @@ transition:
   when there is none. The panel reloads on the § 3.5 address it was opened at, its sequence included,
   and its page asks for the session in force then. Reloading earlier would load the previous fan's cookies, or
   have the erasure remove the new fan's.
-- **An erasure whose call was superseded still reloads.** An `identify` that a later call superseded
-  lands nothing (§ 2.6.1), yet an erasure it had already started still removes the web data the page
-  on screen was loaded with. When that erasure completes and the fan the page was loaded for is still
-  the one in force — the same fan identified again meanwhile — the presented hub or panel MUST reload,
-  as that fan.
+- **An erasure reloads the page of a fan who stays.** An erasure removes the web data the page on
+  screen was loaded with, whichever call started it: a `logout()`, a § 2.6.3 revocation or a § 2.6.3
+  sign-out for want of a renewal during which the same fan is identified again, or an `identify` that
+  a later call superseded, which lands nothing (§ 2.6.1). When that erasure completes and the fan the
+  page was loaded for is still the one in force, stored by that call or by a later one, the presented
+  hub or panel MUST reload, as that fan. A fan merely left in place while a later call's answer is
+  still outstanding does not count: that answer reloads the surface when it lands.
 - **Erasures that overlap reload the surface once.** A reload due while another erasure is still
   running waits for it: the surface reloads once, when the last running erasure completes, under the
   identity in force then. An erasure that has not completed within 10 seconds stops holding back
@@ -1837,7 +1997,7 @@ The two platforms hold the safe area differently, and each rule below is normati
 ## 9. Error & Offline Handling
 
 - If a main-frame load fails in **WebView A (the hub)** (no network, DNS failure, HTTP error ≥ 400 on the initial document), the SDK MUST hide the WebView content and show a **native error view**: a short localized message ("Something went wrong" / no-connection variant) and a **Retry** button. Implementations MUST ship the message in English, French and Spanish and resolve it in that order: the first of the device's preferred languages the implementation carries, else the configured `locale` when carried, else English; the two variants MUST be distinct and MUST carry the same text on every platform for the same situation.
-- Retry MUST reload the failed URL in the WebView. Where the failure was the publishable-key exchange (§ 2.5) there is no loaded URL to reload, and Retry MUST re-run the exchange instead. **Holding this rule and § 2.1's together is what the implementation actually has to do, so it is written down here rather than left to be re-derived.** The resolver remembers the exchange's outcome per configuration, failure included, and that memory is not a defect: it is what keeps a `configure` carrying the configuration already in force from paying for a round trip and from throwing away a warm hub that has nothing wrong with it (§ 2.1). An explicit retry is therefore told apart from every other caller asking for the same resolution — the fan's retry discards a **failed** outcome, an `openGames()` reads it. The consequences of drawing the line there, rather than at "stop remembering failures": only a failure is discarded, so a resolved workspace stays resolved and a page-level retry on it sends nothing; an exchange already in flight MUST be left to land rather than duplicated, so a fan tapping Retry twice still sends one request; and neither the warm hub nor the preloaded games are touched, because a retry is a request the fan asked for and not an invalidation of what is already rendered.
+- Retry MUST reload the failed URL in the WebView. Where the failure was the publishable-key exchange (§ 2.5) there is no loaded URL to reload, and Retry MUST re-run the exchange instead. **Holding this rule and § 2.1's together is what the implementation actually has to do, so it is written down here rather than left to be re-derived.** The resolver remembers the exchange's outcome per configuration, failure included, and that memory is not a defect: it is what keeps a `configure` carrying the configuration already in force from paying for a round trip and from throwing away a warm hub that has nothing wrong with it (§ 2.1). An explicit retry is therefore told apart from every other caller asking for the same resolution — the fan's retry discards a **failed** outcome, an `openGames()` reads it, and a renewal of a `hostToken` fan discards only a failure that reached no verdict (§ 2.6.3). The consequences of drawing the line there, rather than at "stop remembering failures": only a failure is discarded, so a resolved workspace stays resolved and a page-level retry on it sends nothing; an exchange already in flight MUST be left to land rather than duplicated, so a fan tapping Retry twice still sends one request; and neither the warm hub nor the preloaded games are touched, because a retry is a request the fan asked for and not an invalidation of what is already rendered.
 
   **And `sdk_rate_limited` MUST NOT be re-armed at all** — the error view stays and no request leaves the device. This is § 2.5's "MUST NOT present it as such" applied to the one surface that could contradict it: a refusal answers in milliseconds, so the button is back under the fan's thumb at once, and the sanction behind that code escalates on the caller's **address** rather than on the key. Everyone behind one carrier NAT or one venue's wifi shares that address, and a third sanction blocks it with no expiry. A button that spends a request there makes the SDK itself the looping client § 2.5 tells a host not to be. The other refusals cost one request per tap and may legitimately change while the app runs — a key re-issued, an application identifier declared — so they are re-armed. Narrowing § 2.1's stamp is the wrong way to reach the same place — the two rules are held apart there on purpose. The **deprecated slug path is unaffected** (there is always a URL to reload), as is any failure of a surface's own document.
 - **Since 0.4.0 the game sheet (WebView B) renders the same error view**, with the sheet's own close affordance still reachable. Until then it showed nothing: a game that 404'd was a black sheet, and the fan had no way to tell a broken game from a slow one.
@@ -1987,7 +2147,94 @@ Implementations MUST report:
 - Releases are tagged `sdk-vX.Y.Z` (e.g. `sdk-v0.1.0`).
 - Distribution repository: **`fastoryapp/fastory-sdk-mobile`** (GitHub, **public, release-only**) — it receives the clean release package per version, with no development history. Each release carries **two tags on the same commit**: `sdk-vX.Y.Z`, canonical for the Flutter channel and the GitHub Release, and the bare `X.Y.Z`, which exists only because SwiftPM resolves nothing else. A host pinning `ref: sdk-vX.Y.Z` on the Flutter channel and a host whose SwiftPM requirement resolves `X.Y.Z` are on the same code.
 - **Three channels, one version.** Two ship from that repository: the **Flutter plugin** (`flutter/fastory_sdk`) since v0.1, and the **native Swift package** (root `Package.swift` + `Sources/FastorySDK`) since **v0.2.0** — `Package.swift` is at the root because SwiftPM cannot resolve a package held in a subdirectory. The third, the **native Android library** `io.fastory:fastory-sdk` on Maven Central, since **v0.5.1**, is the Kotlin core itself, published by the same release at the version of the two tags; a version Central holds is never replaced, so a defect is fixed forward, as for a tag. A React Native wrapper follows in a later version; it is the only channel still unshipped.
-- This spec version: **0.6.0**. The public names in § 2 and the channel contract in § 5 are locked (they ship in third-party integrations); any later normative change requires a new spec version and a coordinated SDK release. **The lock covers what § 2 declares, and nothing else**: a name a core made public without § 2 declaring it was never part of the contract, so withdrawing it is a source break to announce, not a change to the surface this section locks.
+- **The iOS SDK carries its own privacy manifest.** The Swift core ships a `PrivacyInfo.xcprivacy` in its resource bundle (`Sources/FastorySDK/Resources`), and every iOS distribution of it carries the file: the Swift package processes that directory, and the plugin's Swift package and podspec carry it in the SDK's resource bundle. The manifest MUST declare exactly what the iOS code does: the required-reason APIs it calls (today `NSPrivacyAccessedAPICategoryUserDefaults`, reason `CA92.1`, for the identity of § 2.6.3), the data it collects (a user ID, `fanId`, and product interaction, the activities of `trackActivity`; both linked to the fan, for app functionality), and no tracking. A release whose iOS code calls another API from Apple's required-reason list, or sends Fastory another data type, MUST declare it in the same release. What the host hands the SDK is the host's to declare in its own manifest: the metadata of its activities, and the claims of its host token besides the subject, such as a verified `email` the API keeps with the fan.
+- This spec version: **0.6.1**. The public names in § 2 and the channel contract in § 5 are locked (they ship in third-party integrations); any later normative change requires a new spec version and a coordinated SDK release. **The lock covers what § 2 declares, and nothing else**: a name a core made public without § 2 declaring it was never part of the contract, so withdrawing it is a source break to announce, not a change to the surface this section locks.
+- **Changes in 0.6.1.** A `hostToken` fan's session survives what the host's provider or the server
+  cannot answer right now: the provider can answer that it is unavailable, and a renewal that reaches no
+  verdict retries on a backoff that honours `Retry-After`. On Android, a `fanId` sign-in the
+  application id cannot return to is refused before any browser opens; the iOS SDK carries its own
+  privacy manifest; and an erasure that the same fan outlasts reloads the surface on screen.
+
+  **A host token provider can say it cannot answer right now** (§ 2.2, 2.3, 2.4, 2.6.3, 5.2 and
+  14.2, amended). `setHostTokenResultProvider` registers a provider answering a `FastoryHostTokenResult`:
+  a token, `unavailable` or `refused`. `unavailable` keeps the `hostToken` fan identified with their
+  activities, and the provider is asked again later; `refused` signs the fan out with `expired`, as
+  `setHostTokenProvider`'s `null` still does. A provider that throws before answering (Android, Flutter), and in Flutter
+  an answer that fails to cross the channel or does not arrive within 15 seconds, now read as
+  unavailable rather than as a refusal; on Android, an exception a provider throws synchronously no
+  longer reaches the main thread uncaught. Only a provider's first answer to a request counts, and a
+  printed answer names its case without its token on all three platforms. Before, a provider that needed the network to mint its assertion signed
+  the fan out offline and erased the activities they had declared.
+
+  **The same fan reached in another mode reloads the page** (§ 2.6.1, § 7, amended). A hub or a
+  panel on screen now reloads once, signed in, when an erasure removed its web data and the fan it
+  was loaded for is still identified once that erasure completes, whatever the mode: a `hostToken`
+  fan who signs in with `fanId`, or the reverse, and, on iOS, the same fan identified again while a
+  § 2.6.3 revocation, or a sign-out for want of a renewal, erased. Before, the reload compared the
+  `fanId` alone, so these transitions erased the page's cookies and left it on screen without them.
+  Erasures that overlap still reload it once. No name and no channel shape moves.
+
+  **A `hostToken` fan's re-exchange that reaches no verdict keeps the fan** (§ 2.6.3, amended). A
+  re-exchange of the provider's assertion answered `429` or `5xx` now leaves the fan identified,
+  keeps their activities and tries again later, as a re-exchange that gets no answer already did, and
+  as a `fanId` fan's refresh token already did. Any other `4xx` still revokes the fan with `rejected`.
+  Before, a `429` or a `5xx` revoked a `hostToken` fan, so a server briefly overloaded during that
+  exchange signed the fan out and erased the activities they had declared offline.
+
+  **A revocation overtaken by a later call is still announced** (§ 2.6.1, § 2.6.3, amended). On
+  iOS, a revocation whose erasure a later `identify`, `logout()` or replacing `configure()` overtook
+  now emits `identityRevoked`, before anything that call announces, and the same fan identified
+  again during that erasure is announced with `identityResolved`, as Android already did. A
+  sign-out, or the drop of a fan by an `identify` that a later call superseded, now also removes a
+  session that a renewal set up again while it erased, with its standing answer and the identity
+  kept across launches. Before, on iOS, the host heard of neither event, and such a session stayed
+  behind the dropped fan. No name and no channel shape moves.
+
+  **A privacy manifest in the iOS SDK** (§ 10, new rule above). The Swift package and the plugin, through Swift Package Manager and CocoaPods, now ship `PrivacyInfo.xcprivacy` in the SDK's resource bundle. Before, the SDK shipped none, and each host app had to declare the SDK's use of `UserDefaults` in its own manifest. Nothing in the public surface changes.
+
+  **A `hostToken` fan survives a busy exchange of the publishable key** (§ 2.6.3, amended). When
+  the exchange of the key that a `hostToken` fan's re-exchange waits for, as at launch, gets no
+  answer or a `5xx`, the fan now stays identified with their activities, and the next attempt in the
+  same launch exchanges the key again. A `429`, with or without `sdk_rate_limited`, keeps the fan and their activities
+  too, and the renewal does not retry it before the next launch. Only a refused key still revokes
+  the fan. On Android, an exchange of a host assertion or of a `fanId` login code answered with no
+  body is now read from its status, as on iOS: a `4xx` other than `429` makes the renewal revoke the
+  fan, and `identify`, `hostToken` or `fanId`, reports `identify_rejected` for any answer other than
+  a `2xx`, where it reported a network failure. Before, a `5xx` or a `429` on the
+  exchange of the key revoked the fan and erased their activities, and a failed exchange of the key was reused
+  for the rest of the launch, so a fan it had kept was not renewed before the next launch.
+
+  **A renewal that reached no verdict backs off** (§ 2.6.3, amended). Its retry now waits 30
+  seconds, then twice as long after each renewal that fails the same way, up to 5 minutes, drawn up
+  to a fifth shorter, and at least the `Retry-After` in seconds the server sent, up to one hour,
+  drawn up to a fifth longer. A renewal asked in the meantime that fails the same way counts as the next failure. A
+  renewal that succeeds, a new session, an `identify`, a `logout()` or a new configuration starts
+  over at 30 seconds. Before, the retry came every 30 seconds whatever the server answered.
+
+  **`fanId` refuses an Android application id the login cannot return to** (§ 2.6, § 2.6.1, § 5.4,
+  amended). On Android, `identify(fanId)` from an app whose application identifier holds `_`, or
+  whose lowercased form the app does not declare as a scheme, now fails at once
+  with the new pre-flight code `invalid_application_id`, before any browser opens, and leaves the
+  identity in force as it was. Before, the login opened and never came back: with `_` the login page
+  could not build the redirect and stayed on its loading screen, with an uppercase letter the
+  redirect came back lowercased and Android delivered it to no activity, and so did a build variant
+  whose `applicationIdSuffix` the declared scheme leaves out; the call ended minutes later with
+  `login_cancelled`. An app that declares the lowercased identifier it runs under already worked,
+  and still does. The pre-flight family grows from four codes to five; iOS and
+  the other modes are unchanged, and no other name or channel shape moves.
+
+  **A `hostToken` fan with no provider survives a session refresh that reaches no verdict**
+  (§ 2.6.3, § 14.3, amended). When the refresh of the embed session gets no answer, a `429` or a
+  `5xx`, and no provider is registered, the fan now stays identified with the session they hold and
+  their activities, nothing is emitted, and the SDK refreshes again on the backed-off retry of
+  § 2.6.3. A `429` or a `5xx` there paces an attempt to send activities that waits on that renewal,
+  as the same answer from a credential does. A fan whose mode has a credential to present, a
+  registered provider or a `fanId` fan's refresh token, still goes on to it at once, as before. A
+  refused refresh still lapses with `expired`, and a refusal is what a retry gets once the session
+  has expired; until the server answers one, the fan stays identified. Before, such a refresh
+  revoked the fan with `expired` and erased their activities while the session was still valid. No
+  name and no channel shape moves.
+
 - **Changes in 0.6.0.** The live game pages are told of every `identify` that hands the fan a
   new session, the same fan included; the host can declare its fan's activities, which the SDK
   carries to Fastory to be credited, network or not; on iOS the membership panel runs to the
@@ -3374,12 +3621,10 @@ Storing it is the SDK's own work, done after the call returns (§ 14.2).
   `identify_network_error`: the activities declared before it are kept for the fan, but the SDK is
   anonymous until an `identify` succeeds, and refuses the calls made in between. A host need not
   identify a restored fan again; when it does, it is best done once the network is back.
-- **A `hostToken` fan without a session while offline depends on the host's provider** — a fan
-  restored at launch, or one whose session lapsed at the stadium. Their session returns only through
-  the provider's assertion (§ 2.6.3), every attempt to send asks for it (§ 14.3), and a provider that
-  answers `null`, fails or never answers revokes the fan (§ 5.2), which erases the queue. A provider
-  that needs the network to mint its assertion therefore costs the fan, offline, every activity the
-  queue held.
+- **A `hostToken` fan without a session keeps their queue offline until the host's provider refuses.** Their
+  session returns only through the provider's assertion (§ 2.6.3). An answer the provider cannot give
+  right now keeps the fan and the queue; a refusal, including the `null` of `setHostTokenProvider`,
+  revokes the fan (§ 5.2), which erases the queue.
 
 ### 14.3 Sending
 
@@ -3419,9 +3664,10 @@ Its rules:
   a crowd must not spend them on retries. An attempt that finds a renewal already in flight — begun
   at launch, before the session expires, or for any other reason — joins it rather than starting
   another, and that renewal keeps its own reading of the answer: a session refresh answered with a
-  `429` or a `5xx` still falls back to the fan's own credential, and a `429` or a `5xx` from that
-  credential paces the attempt all the same while the renewal still retries or revokes as it would
-  with no activity waiting. Only a renewal an attempt began stops at such an answer, at either step,
+  `429` or a `5xx` still falls back to the fan's own credential, when their mode has one to present
+  (§ 2.6.3), and a `429` or a `5xx` from that credential — or from the refresh itself, when there is
+  none — paces the attempt all the same while the renewal still retries as it would with no
+  activity waiting. Only a renewal an attempt began stops at such an answer, at either step,
   with no retry of its own; when the SDK needed a renewal on its own account meanwhile, that need
   keeps its retry. A renewal that gets no answer at all follows the
   network-error rule instead, as it cost the server nothing.

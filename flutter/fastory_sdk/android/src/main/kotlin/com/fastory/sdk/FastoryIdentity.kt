@@ -71,10 +71,13 @@ public class FastoryIdentifyException(
     /** The status the server answered the exchange with, when it answered one. */
     internal var httpStatus: Int? = null
 
+    internal var retryAfterSeconds: Long? = null
+
     internal companion object {
         const val MODE_UNAVAILABLE = "identify_mode_unavailable"
         const val INVALID_IDENTITY_MODE = "invalid_identity_mode"
         const val INVALID_HOST_TOKEN = "invalid_host_token"
+        const val INVALID_APPLICATION_ID = "invalid_application_id"
         const val LOGIN_CANCELLED = "login_cancelled"
         const val REJECTED = "identify_rejected"
         const val NETWORK_ERROR = "identify_network_error"

@@ -5,11 +5,15 @@ Flutter plugin of the Fastory Mobile SDK. It opens a Fanzone's games hub in a fu
 browser. The real logic is native — this package is a thin bridge over the same Swift and Kotlin cores
 the native channels ship.
 
-Scope: Fastory Mobile SDK v0.6.0 (ultra-light, WebView-based).
+Scope: Fastory Mobile SDK v0.6.1 (ultra-light, WebView-based).
 
 This file is the Dart reference: every method, event and error the plugin exposes. `README.md` at the
 repository root is the full integration guide (it also covers the native iOS and Android channels), and `SPEC.md`
 is the normative contract all channels conform to.
+
+Before you submit your app to the App Store or Google Play, go through *Store submission checklist* in
+`README.md` at the repository root: what the SDK brings to your app's review, from the privacy
+manifest to the data safety form.
 
 ## Requirements
 
@@ -17,12 +21,30 @@ is the normative contract all channels conform to.
 - iOS 15+ (deployment target 15.0 in the host app's Xcode project; with CocoaPods, its Podfile must
   also declare `platform :ios, '15.0'`)
 - Android minSdk 24 (the host app must declare `minSdk = 24`)
-- Android, since 0.5.0: the `appAuthRedirectScheme` manifest placeholder, set to your application id
-  in `android { defaultConfig { … } }` of your app's Gradle file —
-  `manifestPlaceholders += [appAuthRedirectScheme: applicationId]` in `build.gradle`,
-  `manifestPlaceholders["appAuthRedirectScheme"] = "your.application.id"` in `build.gradle.kts`.
-  The plugin depends on AppAuth, the OpenID library the `FastoryFanId` login runs through, and your
-  build fails at manifest merge without it — whether or not you ever call `FastoryFanId`
+- Android, since 0.5.0: the `appAuthRedirectScheme` manifest placeholder, set to each build
+  variant's application id in lowercase, suffix included, in your app's Gradle file:
+  ```groovy
+  // android/app/build.gradle
+  androidComponents {
+    onVariants(selector().all()) { variant ->
+      variant.manifestPlaceholders.put(
+        "appAuthRedirectScheme",
+        variant.applicationId.map { it.toLowerCase(Locale.ROOT) }
+      )
+    }
+  }
+  ```
+  In `build.gradle.kts`, the same block with `import java.util.Locale` and
+  `it.lowercase(Locale.ROOT)`. An app with one all-lowercase id and no `applicationIdSuffix` can
+  instead set `manifestPlaceholders["appAuthRedirectScheme"] = "your.application.id"` in
+  `defaultConfig`. The plugin depends on AppAuth, the OpenID library the `FastoryFanId` login runs
+  through, and your build fails at manifest merge without the placeholder — whether or not you ever
+  call `FastoryFanId`
+- Android, for `FastoryFanId` only: an application id with no underscore (`_`), since it is the
+  login's return scheme — `flutter create` gives `com.example.my_app` to a project named `my_app`,
+  and with such an id `FastoryFanId` fails at once with `invalid_application_id` while every other
+  mode works as usual. The same code comes back when the placeholder misses the id a build runs
+  under: an uppercase letter left as it is, or a debug build's `applicationIdSuffix`
 
 The plugin depends on `androidx.webkit` since 0.4.0 — it is the only Android API that reports which
 frame posted a message and from which origin, which the reply channel needs before it hands back a fan
@@ -40,7 +62,7 @@ dependencies:
     git:
       url: https://github.com/fastoryapp/fastory-sdk-mobile
       path: flutter/fastory_sdk
-      ref: sdk-v0.6.0
+      ref: sdk-v0.6.1
 ```
 
 On iOS the plugin resolves through Swift Package Manager or CocoaPods, whichever your app uses:
@@ -232,6 +254,7 @@ Two things to know before you pick the key path:
 | `Fastory.setBridgeReply(type, payload)` | Declares what the SDK answers when a web surface asks — see *Answering the web content* |
 | `Fastory.setHostTokenProvider(provider)` | Registers a `FastoryHostTokenProvider` the SDK calls back for a fresh host token when a delegated session needs renewing; `null` clears it — see *Keeping a `hostToken` fan signed in* — *since 0.5.0* |
 | `Fastory.trackActivity(type, {metadata})` | Declares an activity of the identified fan for Fastory to credit. Completes at once, network or not — see *Activities* — *since 0.6.0* |
+| `Fastory.setHostTokenResultProvider(provider)` | Registers a `FastoryHostTokenResultProvider`, which answers a token, `unavailable` or `refused`; it shares the slot of `setHostTokenProvider`, and `null` clears it — see *Keeping a `hostToken` fan signed in* — *since 0.6.1* |
 
 ```dart
 await Fastory.openGames();
@@ -449,8 +472,24 @@ A `FastoryHostToken` session has a short lifetime. The SDK keeps the fan identif
 a visible break — give it a way to fetch a fresh token:
 
 ```dart
-Fastory.setHostTokenProvider(() async => await yourBackend.freshJwt()); // return null when you cannot
+Fastory.setHostTokenResultProvider(() async {
+  final String? jwt = await yourBackend.freshJwt(); // a throw reads as unavailable
+  return jwt == null
+      ? const FastoryHostTokenResult.refused()
+      : FastoryHostTokenResult.token(jwt);
+});
 ```
+
+- Your provider has three answers (since 0.6.1): `FastoryHostTokenResult.token(jwt)`, which the SDK
+  exchanges; `FastoryHostTokenResult.unavailable()` when you cannot get one right now — no network,
+  your backend down — which keeps the fan identified with their activities, emits nothing, and has the
+  SDK ask again later; and `FastoryHostTokenResult.refused()` when the fan is no longer signed in to
+  your app, which signs them out with `FastoryIdentityRevoked(reason: expired)`. A provider that throws,
+  or whose answer does not arrive within 15 seconds, answers unavailable.
+- `Fastory.setHostTokenProvider(() async => await yourBackend.freshJwt())`, the 0.5.0 registration,
+  still works and shares the same slot: its token is a token and its `null` a refusal, so return
+  `null` only to sign the fan out. Since 0.6.1 its throw and its timeout read as unavailable, where
+  they used to sign the fan out.
 
 - It refreshes the session server-side while it is still valid, asking no one; it calls your provider
   when that refresh fails or there is no session to refresh — once the session has expired, or for a
@@ -744,8 +783,9 @@ that fails keeps them for that fan, to be sent once the same fan is identified a
 SDK is anonymous and refuses new calls. So a fan restored at launch needs no new `identify` offline:
 their activities are accepted at once, and an `identify` that fails for lack of network refuses the
 calls that follow it until one succeeds. For a `FastoryHostToken` fan whose session lapsed, each
-attempt asks your `setHostTokenProvider` for a token: a provider that cannot answer offline revokes
-the fan, which erases the queue.
+attempt asks your provider for a token: one that answers unavailable offline, or throws, keeps the
+fan and the queue, and is asked again at the next attempt; offline, only a refusal revokes the fan, which erases the
+queue.
 
 **What Fastory credits** is decided on its side, not by the SDK: by default an activity earns one
 star, and per UTC day a fan is credited at most 10 activities of one type and at most 10 activities
@@ -792,6 +832,7 @@ Every failure crosses the channel as a `PlatformException`; branch on `code`.
 | `identify_mode_unavailable` | `identify` | `fanId` or `hostToken` when you configured with a `fanzoneSlug` instead of a publishable key |
 | `invalid_identity_mode` | `identify` | The native side answered with a mode Dart does not know. Never caused by your input — a defect to report |
 | `invalid_host_token` | `identify` | The `hostToken` JWT is absent or blank. A malformed or expired one is not caught here — it comes back as `identify_rejected` (the SDK never validates it) |
+| `invalid_application_id` | `identify` | Android: `fanId` from an app the login cannot return to — its application id holds `_`, or `appAuthRedirectScheme` does not declare the lowercased id this build runs under (an uppercase letter, an `applicationIdSuffix`). Refused before any browser opens, the fan you had kept; the message says which case applies — *since 0.6.1* |
 | `login_cancelled` | `identify` | The fan dismissed the system-browser login (`fanId`) |
 | `identify_rejected` | `identify` | The API refused the identity; `details` carry its own code |
 | `identify_network_error` | `identify` | The identity could not be reached — nothing was refused |
@@ -822,9 +863,9 @@ Dart side can see — no identifier, both identifiers, a key from the wrong envi
 
 ## Architecture
 
-- Dart ↔ native: `MethodChannel('fastory_sdk')` carrying the nine methods (`configure`, `openGames`,
+- Dart ↔ native: `MethodChannel('fastory_sdk')` carrying one call per method (`configure`, `openGames`,
   `openMembership`, `close`, `identify`, `logout`, `setBridgeReply`, `setHostTokenProvider`,
-  `trackActivity`) — plus
+  `trackActivity`; `setHostTokenResultProvider` sends `setHostTokenProvider` too) — plus
   `requestHostToken` the other way, native asking Dart for a fresh host token — and
   `EventChannel('fastory_sdk/events')` carrying the twelve events of *Events* above.
 - Android: `FastorySdkPlugin` (`com.fastory.sdk.flutter`) delegates to the core classes
